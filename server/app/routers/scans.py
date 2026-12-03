@@ -183,7 +183,7 @@ def _summary(session: Session, s: Scan) -> dict:
             "jobs_total": sum(jstat.values()),
             "jobs_done": jstat.get("done", 0) + jstat.get("failed", 0) + jstat.get("cancelled", 0),
             "jobs_failed": jstat.get("failed", 0),
-            "running": jstat.get("running", 0) + jstat.get("claimed", 0),
+            "running": jstat.get("running", 0) + jstat.get("claimed", 0) + jstat.get("saving", 0),
             "created_at": s.created_at, "last_run_at": s.last_run_at, "finished_at": s.finished_at,
             **window_info(s.window_json)}
 
@@ -224,7 +224,7 @@ def _stages(session: Session, scan: Scan) -> list[dict]:
 
     def unfinished(i: int) -> int:
         d = jobs.get(i, {})
-        return d.get("pending", 0) + d.get("claimed", 0) + d.get("running", 0)
+        return d.get("pending", 0) + d.get("claimed", 0) + d.get("running", 0) + d.get("saving", 0)
 
     def is_done(i: int) -> bool:
         if i not in done_state:
@@ -260,7 +260,7 @@ def _stages(session: Session, scan: Scan) -> list[dict]:
                     "produces": st.get("produces", ""), "state": state,
                     "jobs": {"total": total, "done": d.get("done", 0), "failed": d.get("failed", 0),
                              "cancelled": d.get("cancelled", 0), "pending": d.get("pending", 0),
-                             "running": d.get("running", 0) + d.get("claimed", 0)},
+                             "running": d.get("running", 0) + d.get("claimed", 0) + d.get("saving", 0)},
                     "items": merged.get(i, 0) if st.get("kind") == "merge" else items.get(i, 0),
                     "findings": found.get(i, 0), "gives": st.get("gives", ""),
                     "category": st.get("category", ""), "accepts": st.get("accepts", ""),
@@ -412,6 +412,21 @@ def rerun(scan_id: int, session: Session = Depends(get_session)):
     log_activity(session, "scan_rerun", f"Scan '{scan.name}' run #{scan.run_no} started ({jobs} jobs)",
                  scan_id=scan_id)
     return {"ok": True, "status": scan.status, "run_no": scan.run_no, "jobs": jobs}
+
+
+@router.post("/{scan_id}/retry-failed")
+def retry_failed(scan_id: int, session: Session = Depends(get_session)):
+    """Queue this run's failed jobs again (fresh attempts). A finished or stopped scan resumes to run them."""
+    scan = _scan_or_404(session, scan_id)
+    n = session.execute(update(Job).where(Job.scan_id == scan_id, Job.run_no == scan.run_no, Job.status == "failed")
+                        .values(status="pending", attempts=0, runner_id=None, error=None, finished_at=None)).rowcount
+    if n and scan.status in ("done", "stopped"):
+        scan.status, scan.finished_at = "running", None
+        session.add(scan)
+    session.commit()
+    if n:
+        log_activity(session, "jobs_retried", f"Scan '{scan.name}': {n} failed job(s) queued again", scan_id=scan_id)
+    return {"ok": True, "retried": n, "status": scan.status}
 
 
 # ---- targets ------------------------------------------------------------------------------------------------
@@ -689,7 +704,7 @@ def scan_report(scan_id: int, session: Session = Depends(get_session)):
 
 
 # ---- jobs + live log ----------------------------------------------------------------------------------------
-_JOB_RANK = {"running": 0, "claimed": 1, "pending": 2, "failed": 3, "done": 4, "cancelled": 5}
+_JOB_RANK = {"running": 0, "claimed": 1, "saving": 2, "pending": 3, "failed": 4, "done": 5, "cancelled": 6}
 
 
 @router.get("/{scan_id}/jobs")

@@ -48,10 +48,15 @@ def run(args) -> int:
 
     result = process.run(cmd, timeout=300)
     if not result.successful():
-        dbg("nuclei exited with a non-zero status.")
+        dbg(f"nuclei exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    # nuclei writes nothing when it finds nothing, so only a missing binary / a hard error is a failure
+    err = process.failure(result, "nuclei", bool(output.strip()) or result.returncode == 0, 300)
+    if err:
+        output_result([], args.output, err)
+        return 1
 
     findings: list[dict] = []
     for line in output.splitlines():

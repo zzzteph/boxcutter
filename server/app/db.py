@@ -10,8 +10,24 @@ from sqlmodel import Session, SQLModel, create_engine
 from .config import settings
 
 _is_sqlite = settings.database_url.startswith("sqlite")
-_connect_args = {"check_same_thread": False} if _is_sqlite else {}
-engine = create_engine(settings.database_url, echo=False, pool_pre_ping=True, connect_args=_connect_args)
+# SQLite: wait up to 30s for the write lock instead of failing. The pool is sized for a fleet of scanners
+# posting events/results while the UI polls (the default 5 + 10 runs dry under load).
+_connect_args = {"check_same_thread": False, "timeout": 30} if _is_sqlite else {}
+engine = create_engine(settings.database_url, echo=False, pool_pre_ping=True, connect_args=_connect_args,
+                       pool_size=settings.db_pool_size, max_overflow=settings.db_pool_size * 2, pool_timeout=60)
+
+if _is_sqlite:
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_conn, _record):
+        """Per connection: WAL (readers never block the writer), NORMAL sync (safe in WAL mode, no fsync per
+        commit), and wait for the write lock instead of failing."""
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")
+        cur.execute("PRAGMA busy_timeout=30000")
+        cur.close()
 
 
 def init_db() -> None:
@@ -24,10 +40,6 @@ def init_db() -> None:
     assert models
     SQLModel.metadata.create_all(engine)
     _add_missing_columns()
-    if _is_sqlite:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-            conn.exec_driver_sql("PRAGMA busy_timeout=5000")
 
 
 def _add_missing_columns() -> None:

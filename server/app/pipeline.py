@@ -24,11 +24,12 @@ through dnsx before anything else uses them.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
 import shlex
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit as _urlsplit
 
 from sqlmodel import Session
 
@@ -62,6 +63,15 @@ INPUT_HELP = {
 # a template's `accepts` -> the input a stage feeding it should use by default
 DEFAULT_INPUT = {"domain": "hosts", "host": "all", "network": "hosts", "url": "urls", "spec": "urls",
                  "graphql": "urls", "endpoint": "param-urls", "js": "js-urls", "any": "all"}
+
+# the same URL is parsed for every stage it is offered to (a merge hands thousands to several stages)
+urlsplit = functools.lru_cache(maxsize=65536)(_urlsplit)
+
+
+@functools.lru_cache(maxsize=65536)
+def _param_names(query: str) -> str:
+    return ",".join(sorted({k for k, _ in parse_qsl(query, keep_blank_values=True)}))
+
 
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|"
                       r"^\d{1,3}(\.\d{1,3}){3}$", re.I)
@@ -180,9 +190,9 @@ def select_targets(input_name: str, items: list, with_items: bool = False) -> li
                 p = urlsplit(v)
             except ValueError:
                 continue
-            names = sorted({k for k, _ in parse_qsl(p.query, keep_blank_values=True)})
+            names = _param_names(p.query)
             if names:
-                add(v, _k(p.scheme.lower(), p.netloc.lower(), p.path, ",".join(names)), [], it)
+                add(v, _k(p.scheme.lower(), p.netloc.lower(), p.path, names), [], it)
         elif input_name == "js-urls":
             if not _is_url(v):
                 continue

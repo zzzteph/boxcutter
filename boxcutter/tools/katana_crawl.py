@@ -34,7 +34,10 @@ def run(args) -> int:
         output_result([], args.output, "Use either --js or --params, not both.")
         return 1
 
-    crawled = _run_katana(target, args.timeout, args.opt_args, getattr(args, "header", []), dbg)
+    crawled, err = _run_katana(target, args.timeout, args.opt_args, getattr(args, "header", []), dbg)
+    if err:                                   # katana did not crawl - that is not "no URLs"
+        output_result([], args.output, err)
+        return 1
 
     urls: list[str] = []
     for url in crawled:
@@ -48,7 +51,7 @@ def run(args) -> int:
     return 0
 
 
-def _run_katana(target: str, timeout: int, opt_args: str, headers: list[str], dbg) -> list[str]:
+def _run_katana(target: str, timeout: int, opt_args: str, headers: list[str], dbg) -> tuple[list[str], str | None]:
     tmp = fsutil.temp_file("katana_")
     cmd = [
         "katana", "-u", target, "-fsu", "-xhr", "-jc", "-jsl",
@@ -61,14 +64,17 @@ def _run_katana(target: str, timeout: int, opt_args: str, headers: list[str], db
 
     result = process.run(cmd, timeout=timeout)
     if not result.successful():
-        dbg("katana exited with a non-zero status.")
+        dbg(f"katana exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    err = process.failure(result, "katana", bool(output.strip()), timeout)
+    if err:
+        return [], err
 
     urls: list[str] = []
     for line in output.splitlines():
         line = line.strip()
         if line and line not in urls:
             urls.append(line)
-    return urls
+    return urls, None

@@ -378,8 +378,13 @@ def run_job(job: dict, secrets: dict) -> dict:
             envelope = parsed             # structured findings for the diff; `report` keeps the raw JSON too
     except Exception:  # noqa: BLE001 - non-JSON / partial stdout
         pass
+    # the tool's own verdict counts: {"success": false, "error": "..."} means it could not check the target
+    # (a missing/crashed binary, a timeout), which is a failed job - not "0 results"
+    tool_error = envelope.get("error") if isinstance(envelope, dict) and envelope.get("success") is False else None
     if killed:
         error = killed                    # a killed job is failed, but its partial output above is preserved
+    elif tool_error:
+        error = str(tool_error)[:500]
     elif proc.returncode not in (0, None):
         error = f"exit {proc.returncode}"
     if report:
@@ -388,6 +393,29 @@ def run_job(job: dict, secrets: dict) -> dict:
         n = len(envelope.get("data") or []) if isinstance(envelope, dict) else 0
         _emit(job["id"], f"failed — {error}" if error else f"finished — {n} result item(s)", phase="run")
     return {"envelope": envelope, "report": report, "error": error, "cancelled": cancelled}
+
+
+def _post_result(job_id: int, body: dict) -> None:
+    """Deliver a finished job's result. A failed or timed-out post is retried with backoff until the server
+    confirms it - the job stays listed as running in heartbeats meanwhile, so the server keeps waiting for it.
+    Gives up on a 4xx (the server no longer wants this result), on a cancel, or after an hour."""
+    delay, deadline = 2.0, time.time() + 3600
+    while True:
+        try:
+            _req("POST", f"/runner/jobs/{job_id}/result", body, CFG["token"], timeout=120)
+            return
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                return
+        except Exception:  # noqa: BLE001 - timeout, connection refused, server restarting ...
+            pass
+        if time.time() > deadline:
+            return
+        with _LOCK:
+            if job_id in CANCEL:
+                return
+        time.sleep(delay)
+        delay = min(delay * 2, 60.0)
 
 
 def worker(idx: int) -> None:
@@ -418,11 +446,7 @@ def worker(idx: int) -> None:
             with _LOCK:
                 was_cancelled = bool(out.get("cancelled")) or job["id"] in CANCEL
             if not was_cancelled:                 # a cancelled job posts NOTHING — its integer id may already be
-                try:                               # reused by a newer scan, and the server has dropped it anyway
-                    _req("POST", f"/runner/jobs/{job['id']}/result", {**out, "token": tok},
-                         CFG["token"], timeout=30)
-                except Exception:  # noqa: BLE001
-                    pass
+                _post_result(job["id"], {**out, "token": tok})   # reused by a newer scan, and the server dropped it
             with _LOCK:
                 JOB_TOKENS.pop(job["id"], None)
                 CANCEL.discard(job["id"])

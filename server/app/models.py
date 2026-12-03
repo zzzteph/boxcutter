@@ -99,11 +99,13 @@ class Job(SQLModel, table=True):
     # stale agent finishing a deleted job could post its result to a REUSED id now owned by a new scan. The
     # agent echoes this token; result/event posts whose token doesn't match the current job are rejected.
     token: str = Field(default="", max_length=32)
-    status: str = Field(default="pending", index=True, max_length=24)  # pending|claimed|running|done|failed|cancelled
+    # pending|claimed|running|saving|done|failed|cancelled - "saving": the result arrived and waits for ingest.py
+    status: str = Field(default="pending", index=True, max_length=24)
     runner_id: Optional[int] = Field(default=None, index=True)
     attempts: int = 0
     argv_json: str = _text("[]")                                # the exact boxcutter command run for this target
     output: str = _text("")                                     # raw engine stdout for the debug view
+    result_json: str = _text("")                                # a posted result waiting to be processed
     claimed_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     error: Optional[str] = Field(default=None, sa_column=Column(Text))

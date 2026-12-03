@@ -29,10 +29,14 @@ def run(args) -> int:
 
     result = process.run(cmd, timeout=240)
     if not result.successful():
-        dbg("subfinder exited with a non-zero status.")
+        dbg(f"subfinder exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    err = process.failure(result, "subfinder", bool(output.strip()), 240)
+    if err:
+        output_result([], args.output, err)
+        return 1
 
     dbg("Parsing subfinder results")
 

@@ -64,9 +64,14 @@ def run(args) -> int:
 
     result = process.run(cmd, timeout=args.timeout)
     if not result.successful():
-        dbg("sqlmap exited with a non-zero status.")
+        dbg(f"sqlmap exited with a non-zero status ({result.returncode}).")
 
     output = _ANSI.sub("", result.stdout)
+    err = process.failure(result, "sqlmap", bool(output.strip()), args.timeout)
+    if err:
+        fsutil.remove_dir(artifact_dir)
+        output_result([], args.output, err)
+        return 1
     fsutil.remove_dir(artifact_dir)
 
     findings = _parse_findings(output, target)

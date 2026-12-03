@@ -31,6 +31,23 @@ class ProcResult:
 _POSIX = os.name == "posix"
 
 
+def failure(result: "ProcResult", name: str, have_output: bool, timeout: int | None = None) -> str | None:
+    """Did the external tool really fail? Returns a short reason, or None when its output can be trusted.
+
+    A tool that exits 0 with nothing found is a real "nothing found". But a binary that is missing, crashed
+    without writing anything, or was killed by the timeout before producing output did NOT check the target -
+    reporting that as "0 results" would hide the failure (and stop everything downstream). Non-zero exits that
+    still produced output keep their partial results."""
+    if result.returncode == 127 and not have_output:
+        return f"{name} is not installed (not found on PATH)"
+    if result.timed_out and not have_output:
+        return f"{name} timed out" + (f" after {timeout}s" if timeout else "") + " without any output"
+    if result.returncode not in (0, None) and not have_output:
+        tail = " ".join((result.stderr or "").strip().splitlines()[-2:])[:300]
+        return f"{name} failed (exit {result.returncode})" + (f": {tail}" if tail else "")
+    return None
+
+
 def split_opt_args(opt_args: str | None) -> list[str]:
     """Split a raw ``--opt-args`` string into argv tokens (shell-style)."""
     if not opt_args:

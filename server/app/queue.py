@@ -26,7 +26,7 @@ from .pipeline import SEED, PlanError, build_plan, children, select_targets
 from .window import is_open, parse as parse_window
 
 _INFLIGHT = ("claimed", "running")
-_UNFINISHED = ("pending", "claimed", "running")
+_UNFINISHED = ("pending", "claimed", "running", "saving")
 _CHUNK = 1000
 # Promotion reads "which targets does this stage already have" and then inserts the rest. The server runs as
 # ONE process, so a lock makes that read-then-insert atomic across concurrent result posts.
@@ -62,7 +62,7 @@ def _enqueue_ids(session: Session, scan: Scan, stage: int, target_ids: list[int]
                 for tid, k in keys.items() if k not in existing]
         if rows:
             session.bulk_insert_mappings(Job, rows)
-            session.commit()
+            session.flush()                      # the caller commits once for the whole fan-out
             n += len(rows)
     return n
 
@@ -81,7 +81,7 @@ def _ensure_targets(session: Session, scan_id: int, stage: int, triples: list,
                 "args_json": json.dumps(t[2]) if t[2] else ""} for t in chunk if t[1] not in have]
         if new:
             session.bulk_insert_mappings(Target, new)
-            session.commit()
+            session.flush()
             if new_keys is not None:
                 new_keys.update(r["key"] for r in new)
             have = dict(session.exec(select(Target.key, Target.id).where(
@@ -148,6 +148,7 @@ def enqueue_entry_stages(session: Session, scan: Scan, only_seed_ids: list[int] 
                     n += _enqueue_ids(session, scan, i, [tid for tid, _ in seeds])
                 else:
                     n += _feed(session, scan, plan, i, [v for _, v in seeds])
+            session.commit()
     return n
 
 
@@ -160,6 +161,7 @@ def promote_items(session: Session, scan: Scan, stage: int, items: list) -> int:
     with _PROMOTE_LOCK:
         for child in children(plan, stage):
             n += _feed(session, scan, plan, child, items)
+        session.commit()                         # one transaction for the whole fan-out of this result
     return n
 
 
@@ -237,22 +239,22 @@ def on_scan_done(session: Session, scan: Scan) -> None:
 
 # ---- claim --------------------------------------------------------------------------------------------------
 def _next_pending_job_id(session: Session):
-    """Fair round-robin: among running scans that still have pending jobs, pick the one with the fewest jobs in
-    flight, tie-broken by scan id; then its oldest pending job."""
+    """Fair round-robin: among running scans inside their scan window, try the one with the fewest jobs in
+    flight first (tie-broken by scan id) and take its oldest pending job. Only cheap indexed lookups - no count
+    over the pending jobs, which can number in the millions."""
     now = datetime.now(timezone.utc)
     running_ids = [sid for sid, w in session.exec(select(Scan.id, Scan.window_json).where(
         Scan.status == "running")).all() if is_open(parse_window(w), now)]      # outside its window: wait
     if not running_ids:
         return None
-    pending = dict(session.exec(select(Job.scan_id, func.count()).where(
-        Job.status == "pending", Job.scan_id.in_(running_ids)).group_by(Job.scan_id)).all())
-    if not pending:
-        return None
     inflight = dict(session.exec(select(Job.scan_id, func.count()).where(
-        Job.status.in_(_INFLIGHT), Job.scan_id.in_(list(pending))).group_by(Job.scan_id)).all())
-    target_scan = min(pending, key=lambda sid: (inflight.get(sid, 0), sid))
-    return session.exec(select(Job.id).where(
-        Job.status == "pending", Job.scan_id == target_scan).order_by(Job.created_at, Job.id).limit(1)).first()
+        Job.status.in_(_INFLIGHT), Job.scan_id.in_(running_ids)).group_by(Job.scan_id)).all())
+    for sid in sorted(running_ids, key=lambda s: (inflight.get(s, 0), s)):
+        jid = session.exec(select(Job.id).where(Job.scan_id == sid, Job.status == "pending")
+                           .order_by(Job.created_at, Job.id).limit(1)).first()
+        if jid is not None:
+            return jid
+    return None
 
 
 def claim_job(session: Session, runner: Runner):
@@ -272,26 +274,75 @@ def claim_job(session: Session, runner: Runner):
 
 
 # ---- sweeper ------------------------------------------------------------------------------------------------
-def requeue_stale(session: Session) -> int:
-    """Return jobs whose runner went silent past the visibility timeout to the queue (or fail after N tries)."""
-    cutoff = datetime.now(timezone.utc) - timedelta(seconds=settings.job_visibility_timeout)
-    n = 0
+def _utc(dt):
+    return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+
+def verify_jobs(session: Session) -> dict:
+    """The job watchdog (every sweep): checks that every job a scanner holds is really still running, so a job
+    can never hang as "running" forever.
+
+    * its scanner went silent (no heartbeat for job_visibility_timeout) -> queued again
+    * its scanner is alive but no longer lists it - it finished, but the result never arrived -> queued again
+    * it has run longer than job_max_runtime -> failed (the scanner is told to stop it)
+
+    A job that keeps failing is marked failed after job_max_attempts. Every case records the reason on the job
+    and a line in Activity. Returns the counts."""
+    now = datetime.now(timezone.utc)
+    silent_cut = now - timedelta(seconds=settings.job_visibility_timeout)
+    grace_cut = now - timedelta(seconds=90)
+    max_cut = now - timedelta(seconds=settings.job_max_runtime + 600) if settings.job_max_runtime else None
+    runners = {r.id: r for r in session.exec(select(Runner)).all()}
+    listed: dict[int, set] = {}
+    counts = {"silent": 0, "lost": 0, "timeout": 0, "failed": 0}
+    scans: set[int] = set()
     for job in session.exec(select(Job).where(Job.status.in_(_INFLIGHT))).all():
-        runner = session.get(Runner, job.runner_id) if job.runner_id else None
-        hb = runner.last_heartbeat if runner else None
-        if hb is not None and hb.tzinfo is None:
-            hb = hb.replace(tzinfo=timezone.utc)
-        if not runner or hb is None or hb < cutoff:
-            job.status = "failed" if job.attempts >= settings.job_max_attempts else "pending"
-            job.runner_id = None
-            job.error = "scanner lost (no heartbeat)"
-            session.add(job)
-            n += 1
-    if n:
+        r = runners.get(job.runner_id) if job.runner_id else None
+        hb, claimed = _utc(r.last_heartbeat) if r else None, _utc(job.claimed_at)
+        kind = None
+        if r is None or hb is None or hb < silent_cut:
+            kind, reason = "silent", "its scanner went silent (no heartbeat)"
+        elif max_cut is not None and claimed is not None and claimed < max_cut:
+            kind, reason = "timeout", f"ran longer than the maximum job time ({settings.job_max_runtime // 60} min)"
+        elif claimed is not None and claimed < grace_cut and hb > claimed + timedelta(seconds=30):
+            if r.id not in listed:
+                try:
+                    listed[r.id] = {int(x) for x in json.loads(r.current_jobs_json or "[]")}
+                except Exception:  # noqa: BLE001
+                    listed[r.id] = set()
+            if job.id not in listed[r.id]:
+                kind, reason = "lost", "the scanner finished it but its result never arrived"
+        if kind is None:
+            continue
+        retry = kind != "timeout" and job.attempts < settings.job_max_attempts
+        job.status = "pending" if retry else "failed"
+        job.error = reason + (" — queued again" if retry else
+                              ("" if kind == "timeout" else f" — failed after {job.attempts} attempts"))
+        job.runner_id = None if retry else job.runner_id
+        if not retry:
+            job.finished_at = now
+            counts["failed"] += 1
+        session.add(job)
+        counts[kind] += 1
+        scans.add(job.scan_id)
+    if scans:
         session.commit()
-        log_activity(session, "agent_lost", f"Requeued {n} job(s) from a lost scanner (no heartbeat)",
-                     severity="warn")
-    return n
+        parts = [f"{counts['lost']} finished without their result arriving" if counts["lost"] else "",
+                 f"{counts['silent']} on a scanner that went silent" if counts["silent"] else "",
+                 f"{counts['timeout']} ran past the maximum job time" if counts["timeout"] else ""]
+        log_activity(session, "job_watchdog", "Job watchdog: " + "; ".join(p for p in parts if p)
+                     + (f" — {counts['failed']} marked failed, the rest queued again" if counts["failed"]
+                        else " — queued again"), severity="warn")
+        for sid in scans:
+            if maybe_finish_scan(session, sid):
+                on_scan_done(session, session.get(Scan, sid))
+    return counts
+
+
+def requeue_stale(session: Session) -> int:
+    """Kept for callers of the old name: runs the job watchdog."""
+    c = verify_jobs(session)
+    return c["silent"] + c["lost"] + c["timeout"]
 
 
 def reconcile_drained_scans(session: Session) -> int:

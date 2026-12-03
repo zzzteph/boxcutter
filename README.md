@@ -129,6 +129,17 @@ twin) — open one to see its graph, duplicate it to change it.
 wires animated while data flows. Click a step for its own log and to filter findings / discovered assets / jobs
 to just that step.
 
+**Is a job really done?** Every job ends as *done*, *failed* (with the reason) or *cancelled* — never stuck:
+
+- A tool that could not check its target — a crashed or missing binary, a timeout before any output — reports a
+  **failure**, not "0 results" (a clean run that finds nothing is still a real *nothing found*). Failed jobs are
+  retried up to 3 times; the reason shows in the **Jobs** tab, and **Retry failed jobs** queues them again.
+- A scanner retries delivering a result until the server confirms it, and the server stores a result at once and
+  processes it in the background (status *saving* for a moment), so a big result can't make posts time out.
+- A **job watchdog** checks every running job every 30 s: if its scanner went silent, or no longer lists a job it
+  never delivered, or a job runs past `JOB_MAX_RUNTIME`, the job is queued again (or failed) with the reason, and
+  Activity says so.
+
 **Schedulers** are named recurring scans: what, on what targets, and a cron schedule. Every run (scheduled, "Run
 now" or "Run again") starts over from the first steps on your targets and flows through the whole workflow again.
 When it finishes, the findings are brought up to date: ones found for the first time are **new**, ones found again
@@ -191,6 +202,8 @@ build && ln -s ../web/dist ../server/web_dist`), then `boxcutter serve`.
 | `ENROLL_TOKEN` | generated | token the built-in scanner (and any agent) enrolls with |
 | `CONCURRENCY` | `2` | parallel jobs of a scanner (0 = idle) |
 | `RUNNER_UI_PORT` | `7070` | agent control-UI port |
+| `JOB_MAX_RUNTIME` | `21600` | seconds a job may run before it is stopped as failed (0 = no limit) |
+| `DB_POOL_SIZE` | `20` | database connections the server keeps open (twice as many more on demand) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SLACK_WEBHOOK_URL` | - | pre-fill notifications |
 
 ## Output

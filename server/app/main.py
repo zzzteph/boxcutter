@@ -15,10 +15,11 @@ from pathlib import Path
 from fastapi import APIRouter, FastAPI
 from sqlmodel import Session
 
+from . import ingest
 from .activity import cap_job_events, prune_logs
 from .config import settings
 from .db import engine, init_db
-from .queue import reconcile_drained_scans, requeue_stale, run_due_schedulers
+from .queue import reconcile_drained_scans, run_due_schedulers, verify_jobs
 from .routers import fleet, runners, scans, schedulers, templates
 from .routers import settings as settings_router
 from .security import BasicAuthMiddleware
@@ -30,7 +31,7 @@ async def _sweeper() -> None:
     while True:
         try:
             with Session(engine) as s:
-                requeue_stale(s)
+                verify_jobs(s)                      # the job watchdog: no job hangs as "running"
                 reconcile_drained_scans(s)
                 run_due_schedulers(s)
                 cycle += 1
@@ -46,6 +47,7 @@ async def _sweeper() -> None:
 async def lifespan(app: FastAPI):
     init_db()
     seed()
+    ingest.start()                     # processes posted results in the background (see ingest.py)
     task = asyncio.create_task(_sweeper())
     try:
         yield
