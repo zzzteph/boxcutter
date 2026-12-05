@@ -53,7 +53,8 @@ def add_arguments(parser) -> None:
     parser.add_argument("--role", dest="roles", action="append", default=[], metavar="NAME",
                         help="Send as this role (repeatable; first one is the baseline). 'anon' = no auth.")
     parser.add_argument("--grep", dest="greps", action="append", default=[], metavar="REGEX",
-                        help="Report whether this regex matches the response headers+body (repeatable)")
+                        help="Report whether this regex matches the response headers+body, with up to 3 matches "
+                             "in context under 'matches' - searched over the FULL body, not the snippet (repeatable)")
     parser.add_argument("--follow", action="store_true", help="Follow redirects (default: off)")
     parser.add_argument("--max-body", type=int, default=1500, help="Body snippet length (default 1500)")
     parser.add_argument("--timeout", type=int, default=20, help="Timeout in seconds (default 20)")
@@ -203,6 +204,19 @@ def _json_shape(body: str, ctype: str):
     return {"type": type(doc).__name__}
 
 
+def _contexts(rx: str, blob: str, n: int = 3, pad: int = 80) -> list:
+    """Up to n matches of rx with pad characters of context each side (searched over the whole blob)."""
+    out = []
+    try:
+        for m in re.finditer(rx, blob, re.I):
+            out.append(blob[max(0, m.start() - pad):m.end() + pad])
+            if len(out) >= n:
+                break
+    except re.error:
+        pass
+    return out
+
+
 def summarise(resp: dict, greps: list, max_body: int) -> dict:
     body = resp.get("body") or ""
     hdrs = {k.lower(): v for k, v in (resp.get("headers") or {}).items()}
@@ -222,6 +236,7 @@ def summarise(resp: dict, greps: list, max_body: int) -> dict:
         "headers": {k: hdrs[k] for k in _KEEP_HEADERS if k in hdrs},
         "json": _json_shape(body, ctype),
         "grep": {g: bool(re.search(g, blob, re.I)) for g in greps},
+        "matches": {g: _contexts(g, blob) for g in greps},
         "body": body[:max_body],
         "_full": body,
     }
