@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -84,8 +85,165 @@ def operations(spec: dict) -> list[dict]:
             if verb.lower() not in _VERBS or not isinstance(op, dict):
                 continue
             op_params = op.get("parameters") if isinstance(op.get("parameters"), list) else []
-            ops.append({"path": str(path), "parameters": [*shared, *op_params]})
+            ops.append({"path": str(path), "parameters": [*shared, *op_params], "method": verb.upper(),
+                        "op": op})
     return ops
+
+
+# --- detailed operations (method, typed params, request body) -------------------------------------------
+
+def _resolve(spec: dict, node: Any, depth: int = 0) -> Any:
+    """Follow a local ``$ref`` (``#/components/...`` or ``#/definitions/...``); depth-capped against cycles."""
+    while isinstance(node, dict) and isinstance(node.get("$ref"), str) and depth < 12:
+        ref = node["$ref"]
+        if not ref.startswith("#/"):
+            return {}
+        cur: Any = spec
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            cur = cur.get(part) if isinstance(cur, dict) else None
+            if cur is None:
+                return {}
+        node, depth = cur, depth + 1
+    return node
+
+
+def _sample(spec: dict, schema: Any, depth: int = 0) -> Any:
+    """A small, type-correct sample value for a schema (example/default/enum first)."""
+    schema = _resolve(spec, schema)
+    if not isinstance(schema, dict) or depth > 4:
+        return "test"
+    for key in ("example", "default"):
+        if key in schema and schema[key] is not None:
+            return schema[key]
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return schema["enum"][0]
+    for comb in ("allOf", "oneOf", "anyOf"):
+        if isinstance(schema.get(comb), list) and schema[comb]:
+            if comb == "allOf":
+                merged: dict = {}
+                for sub in schema[comb]:
+                    val = _sample(spec, sub, depth + 1)
+                    if isinstance(val, dict):
+                        merged.update(val)
+                return merged or _sample(spec, schema[comb][0], depth + 1)
+            return _sample(spec, schema[comb][0], depth + 1)
+    typ = schema.get("type")
+    if isinstance(typ, list):
+        typ = next((t for t in typ if t != "null"), "string")
+    if typ == "object" or (typ is None and isinstance(schema.get("properties"), dict)):
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        return {k: _sample(spec, v, depth + 1) for k, v in list(props.items())[:30]}
+    if typ == "array":
+        return [_sample(spec, schema.get("items"), depth + 1)]
+    if typ == "integer":
+        return 1
+    if typ == "number":
+        return 1.0
+    if typ == "boolean":
+        return True
+    fmt = schema.get("format", "")
+    return {"email": "user@example.com", "uri": "https://example.com/", "url": "https://example.com/",
+            "uuid": "00000000-0000-0000-0000-000000000001", "date": "2024-01-01",
+            "date-time": "2024-01-01T00:00:00Z", "password": "Passw0rd!"}.get(fmt, "test")
+
+
+def _ptype(spec: dict, p: dict) -> str:
+    schema = _resolve(spec, p.get("schema") or {})
+    typ = (schema.get("type") if isinstance(schema, dict) else None) or p.get("type") or "string"
+    return typ if isinstance(typ, str) else "string"
+
+
+def detailed_operations(spec: dict, spec_url: str | None = None) -> list[dict]:
+    """One item per operation: method, concrete url, path template, typed params and a request-body sample.
+
+    Params: ``{"name", "in": path|query|header|cookie|body, "type", "sample", "required"}``. A JSON/form body is
+    flattened to its top-level properties (``in: body``) and also given whole as ``body`` (+ ``content_type``)."""
+    base = base_url(spec, spec_url)
+    if not base:
+        return []
+    out: list[dict] = []
+    for op in operations(spec):
+        o = op["op"]
+        params: list[dict] = []
+        for raw in op["parameters"]:
+            p = _resolve(spec, raw)
+            if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"]:
+                continue
+            where = p.get("in")
+            if where == "body":                       # Swagger 2 body parameter
+                body_schema = p.get("schema")
+                o = {**o, "_sw2_body": body_schema}
+                continue
+            if where == "formData":
+                where = "body"
+            if where not in ("path", "query", "header", "cookie", "body"):
+                continue
+            sample = _sample(spec, p.get("schema") or p)
+            params.append({"name": p["name"], "in": where, "type": _ptype(spec, p), "sample": sample,
+                           "required": bool(p.get("required"))})
+
+        content_type, body = "", None
+        rb = _resolve(spec, o.get("requestBody") or {})
+        content = rb.get("content") if isinstance(rb, dict) and isinstance(rb.get("content"), dict) else {}
+        for ct in ("application/json", "application/x-www-form-urlencoded", "multipart/form-data"):
+            if ct in content:
+                content_type = ct
+                body = _sample(spec, (content[ct] or {}).get("schema") or {})
+                break
+        if body is None and content:
+            ct, media = next(iter(content.items()))
+            content_type, body = ct, _sample(spec, (media or {}).get("schema") or {})
+        if body is None and "_sw2_body" in o:
+            content_type = ((o.get("consumes") or spec.get("consumes") or ["application/json"])[0])
+            body = _sample(spec, o["_sw2_body"])
+        if body is None and any(p["in"] == "body" for p in params):   # Swagger 2 formData
+            content_type = "application/x-www-form-urlencoded"
+            body = {p["name"]: p["sample"] for p in params if p["in"] == "body"}
+        if isinstance(body, dict):
+            known = {p["name"] for p in params if p["in"] == "body"}
+            for k, v in body.items():
+                if k not in known:
+                    params.append({"name": k, "in": "body", "type": _json_type(v), "sample": v, "required": False})
+
+        path = op["path"]
+        for p in params:
+            if p["in"] == "path":
+                path = path.replace("{" + p["name"] + "}", str(p["sample"] if p["sample"] != "test" else 1))
+        path = re.sub(r"\{[^}/]+\}", "1", path)
+        query = {p["name"]: p["sample"] for p in params if p["in"] == "query"}
+        url = base + path + ("?" + urlencode({k: _qs(v) for k, v in query.items()}) if query else "")
+        item = {"method": op["method"], "url": url, "path": base + op["path"], "params": params,
+                "auth": bool(o.get("security") if "security" in o else spec.get("security"))}
+        if o.get("operationId"):
+            item["operation_id"] = str(o["operationId"])[:80]
+        if content_type:
+            item["content_type"] = content_type
+            item["body"] = body
+        out.append(item)
+    return out
+
+
+def _json_type(v: Any) -> str:
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, (list, tuple)):
+        return "array"
+    if isinstance(v, dict):
+        return "object"
+    return "string"
+
+
+def _qs(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, separators=(",", ":"))
+    return str(v)
 
 
 def _param_names(op: dict, where: str) -> list[str]:

@@ -48,6 +48,22 @@ def failure(result: "ProcResult", name: str, have_output: bool, timeout: int | N
     return None
 
 
+def proxy_url() -> str:
+    """The outbound proxy to hand to tools that ignore the environment (katana, nuclei).
+
+    ``BOXCUTTER_PROXY`` wins (e.g. ``http://127.0.0.1:8080`` for Burp); otherwise ``HTTPS_PROXY``/``https_proxy``
+    is honoured, so every tool takes the same route as httpx and the Python tools, which read it already."""
+    return (os.environ.get("BOXCUTTER_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+
+
+def proxy_args(flag: str, opt_args: list[str]) -> list[str]:
+    """``[flag, url]`` when a proxy is configured and the caller's opt-args did not already set one."""
+    url = proxy_url()
+    if not url or flag in opt_args:
+        return []
+    return [flag, url]
+
+
 def split_opt_args(opt_args: str | None) -> list[str]:
     """Split a raw ``--opt-args`` string into argv tokens (shell-style)."""
     if not opt_args:

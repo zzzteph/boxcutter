@@ -43,7 +43,8 @@ def run(args) -> int:
         cmd += ["-tags", args.tags.strip()]
     for header in args.header:
         cmd += ["-H", header]
-    cmd += process.split_opt_args(opt_args)
+    extra = process.split_opt_args(opt_args)
+    cmd += process.proxy_args("-proxy", extra) + extra
     dbg(f"Command: {process.format_command(cmd)}")
 
     result = process.run(cmd, timeout=300)
