@@ -8,6 +8,7 @@ banner, databases, tables, dumped rows).
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 from ..core import fsutil, process
 from ..core.args import add_common_args, add_header_arg, add_opt_args
@@ -59,7 +60,15 @@ def run(args) -> int:
         cmd += ["--data", args.data]
     if getattr(args, "method", None):
         cmd += ["--method", args.method]
-    cmd += process.split_opt_args(opt_args)
+    extra = process.split_opt_args(opt_args)
+    proxy = process.proxy_args("--proxy", extra)
+    if proxy:
+        # sqlmap sends the PROXY's address as TLS SNI when tunnelling; --host is what it uses for SNI instead,
+        # so a proxy that routes by SNI (egress proxies) would otherwise reset every connection.
+        parts = urlparse(target)
+        if parts.scheme == "https" and parts.hostname and not parts.port and "--host" not in extra:
+            proxy += ["--host", parts.hostname]
+    cmd += proxy + extra
     dbg(f"Command: {process.format_command(cmd)}")
 
     result = process.run(cmd, timeout=args.timeout)
