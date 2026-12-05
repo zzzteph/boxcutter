@@ -43,15 +43,21 @@ def run(args) -> int:
         cmd += ["-tags", args.tags.strip()]
     for header in args.header:
         cmd += ["-H", header]
-    cmd += process.split_opt_args(opt_args)
+    extra = process.split_opt_args(opt_args)
+    cmd += process.proxy_args("-proxy", extra) + extra
     dbg(f"Command: {process.format_command(cmd)}")
 
     result = process.run(cmd, timeout=300)
     if not result.successful():
-        dbg("nuclei exited with a non-zero status.")
+        dbg(f"nuclei exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    # nuclei writes nothing when it finds nothing, so only a missing binary / a hard error is a failure
+    err = process.failure(result, "nuclei", bool(output.strip()) or result.returncode == 0, 300)
+    if err:
+        output_result([], args.output, err)
+        return 1
 
     findings: list[dict] = []
     for line in output.splitlines():

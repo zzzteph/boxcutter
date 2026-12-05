@@ -18,6 +18,8 @@ def add_arguments(parser) -> None:
     parser.add_argument("--timeout", type=int, default=120, help="Process timeout in seconds")
     parser.add_argument("--js", action="store_true", help="Return JS URLs only")
     parser.add_argument("--params", action="store_true", help="Return URLs with query params only")
+    parser.add_argument("--read-only", action="store_true",
+                        help="Do not auto-fill and submit forms (drops katana -aff), so the crawl only reads")
     add_opt_args(parser)
     add_header_arg(parser)
     add_common_args(parser)
@@ -34,7 +36,11 @@ def run(args) -> int:
         output_result([], args.output, "Use either --js or --params, not both.")
         return 1
 
-    crawled = _run_katana(target, args.timeout, args.opt_args, getattr(args, "header", []), dbg)
+    crawled, err = _run_katana(target, args.timeout, args.opt_args, getattr(args, "header", []), dbg,
+                               read_only=args.read_only)
+    if err:                                   # katana did not crawl - that is not "no URLs"
+        output_result([], args.output, err)
+        return 1
 
     urls: list[str] = []
     for url in crawled:
@@ -48,27 +54,31 @@ def run(args) -> int:
     return 0
 
 
-def _run_katana(target: str, timeout: int, opt_args: str, headers: list[str], dbg) -> list[str]:
+def _run_katana(target: str, timeout: int, opt_args: str, headers: list[str], dbg,
+                read_only: bool = False) -> tuple[list[str], str | None]:
     tmp = fsutil.temp_file("katana_")
-    cmd = [
-        "katana", "-u", target, "-fsu", "-xhr", "-jc", "-jsl",
-        "-sc", "-aff", "-kf", "all", "-silent", "-o", tmp,
-    ]
+    cmd = ["katana", "-u", target, "-fsu", "-xhr", "-jc", "-jsl", "-sc", "-kf", "all", "-silent", "-o", tmp]
+    if not read_only:
+        cmd.insert(cmd.index("-kf"), "-aff")      # automatic form fill submits forms: a write
     for header in headers:
         cmd += ["-H", header]
-    cmd += process.split_opt_args(opt_args)
+    extra = process.split_opt_args(opt_args)
+    cmd += process.proxy_args("-proxy", extra) + extra
     dbg(f"Command: {process.format_command(cmd)}")
 
     result = process.run(cmd, timeout=timeout)
     if not result.successful():
-        dbg("katana exited with a non-zero status.")
+        dbg(f"katana exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    err = process.failure(result, "katana", bool(output.strip()), timeout)
+    if err:
+        return [], err
 
     urls: list[str] = []
     for line in output.splitlines():
         line = line.strip()
         if line and line not in urls:
             urls.append(line)
-    return urls
+    return urls, None

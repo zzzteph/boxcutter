@@ -95,12 +95,13 @@ def run(args) -> int:
     cmd += ["-o", result_file]
     dbg(f"Command: {process.format_command(cmd)}")
 
-    process.run(cmd, timeout=args.timeout)
+    result = process.run(cmd, timeout=args.timeout)
     if tmp_in:
         fsutil.remove(tmp_in)
 
     if not os.path.exists(result_file):
-        output_result([], args.output, "dnsx produced no output file.")
+        output_result([], args.output, process.failure(result, "dnsx", False, args.timeout)
+                      or "dnsx produced no output file.")
         return 1
     raw = fsutil.read_text(result_file)
     fsutil.remove(result_file)

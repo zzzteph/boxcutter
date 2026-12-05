@@ -37,10 +37,14 @@ def run(args) -> int:
 
     result = process.run(cmd, timeout=args.timeout)
     if not result.successful():
-        dbg("httpx exited with a non-zero status.")
+        dbg(f"httpx exited with a non-zero status ({result.returncode}).")
 
     output = fsutil.read_text(tmp)
     fsutil.remove(tmp)
+    err = process.failure(result, "httpx", bool(output.strip()), args.timeout)
+    if err:                                   # httpx did not check the host - that is not "no web service"
+        output_result([], args.output, err)
+        return 1
 
     services: list[dict] = []
     for line in output.splitlines():

@@ -8,6 +8,7 @@ banner, databases, tables, dumped rows).
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 from ..core import fsutil, process
 from ..core.args import add_common_args, add_header_arg, add_opt_args
@@ -21,6 +22,10 @@ HELP = "Run sqlmap SQL injection scanner against a target URL."
 SQLMAP = "/usr/share/sqlmap/sqlmap.py"
 _ANSI = re.compile(r"\033\[[0-9;]*m")
 _BLOCK = re.compile(r"^---$(.*?)^---$", re.M | re.S)
+# [CRITICAL] lines that mean the target was never actually tested (as opposed to "not injectable")
+_NO_TEST = re.compile(r"\[CRITICAL\] (can't establish SSL connection|unable to connect to the target URL|"
+                      r"connection (timed out|refused|reset)[^\n]*|.*(host|address)[^\n]*(unknown|could not be resolved)"
+                      r"[^\n]*|.*WAF/IPS[^\n]*|page not found \(404\)[^\n]*|.*not stable[^\n]*)", re.I)
 
 
 def add_arguments(parser) -> None:
@@ -59,17 +64,35 @@ def run(args) -> int:
         cmd += ["--data", args.data]
     if getattr(args, "method", None):
         cmd += ["--method", args.method]
-    cmd += process.split_opt_args(opt_args)
+    extra = process.split_opt_args(opt_args)
+    proxy = process.proxy_args("--proxy", extra)
+    if proxy:
+        # sqlmap sends the PROXY's address as TLS SNI when tunnelling; --host is what it uses for SNI instead,
+        # so a proxy that routes by SNI (egress proxies) would otherwise reset every connection.
+        parts = urlparse(target)
+        if parts.scheme == "https" and parts.hostname and not parts.port and "--host" not in extra:
+            proxy += ["--host", parts.hostname]
+    cmd += proxy + extra
     dbg(f"Command: {process.format_command(cmd)}")
 
     result = process.run(cmd, timeout=args.timeout)
     if not result.successful():
-        dbg("sqlmap exited with a non-zero status.")
+        dbg(f"sqlmap exited with a non-zero status ({result.returncode}).")
 
     output = _ANSI.sub("", result.stdout)
+    err = process.failure(result, "sqlmap", bool(output.strip()), args.timeout)
+    if err:
+        fsutil.remove_dir(artifact_dir)
+        output_result([], args.output, err)
+        return 1
     fsutil.remove_dir(artifact_dir)
 
     findings = _parse_findings(output, target)
+    blocked = _NO_TEST.search(output)
+    if blocked and not findings:
+        # sqlmap never got to test (no connection, TLS failure, WAF): that is not "not injectable"
+        output_result([], args.output, f"sqlmap could not test the target: {blocked.group(0)[:200]}")
+        return 1
     raw_detections = len(_BLOCK.findall(output))
     if raw_detections and not findings:
         dbg(f"Discarded {raw_detections} unverified detection(s): sqlmap could not read the DB version/banner "

@@ -17,8 +17,10 @@ from . import (
     httpx_probe,
     js_endpoints,
     katana_crawl,
+    liveless,
     nuclei,
     ping_scan,
+    request,
     scan_secrets,
     sqlmap,
     subfinder,
@@ -36,6 +38,7 @@ TOOLS = [
     dns_brute,
     ping_scan,
     httpx_probe,
+    liveless,
     wayback,
     wayback_domains,
     # Crawl
@@ -46,6 +49,8 @@ TOOLS = [
     nuclei,
     sqlmap,
     fuzz,
+    # Raw requests
+    request,
     # Secrets
     scan_secrets,
     # API specs

@@ -1,15 +1,17 @@
 """swagger-endpoints: turn an OpenAPI/Swagger spec into scannable endpoint URLs.
 
 Default output is concrete URLs (path params filled, query params sampled);
-``--fuzzable`` emits {FUZZ}-marked path/query variants for the fuzz tool. Used
-on its own or as the first step of the swagger workflows.
+``--fuzzable`` emits {FUZZ}-marked path/query variants for the fuzz tool;
+``--detailed`` emits one item per operation (method, url, path template, typed
+params incl. body fields, request-body sample) for agents that build requests.
+Used on its own or as the first step of the swagger workflows.
 """
 
 from __future__ import annotations
 
 from ..core import http
 from ..core.args import add_common_args, add_header_arg
-from ..core.envelope import debug_logger, output_result
+from ..core.envelope import debug_logger, output_result, set_output_kind
 from ..core.validators import is_valid_url
 from . import _openapi
 
@@ -23,6 +25,10 @@ def add_arguments(parser) -> None:
     parser.add_argument(
         "--fuzzable", action="store_true",
         help="Emit {FUZZ}-marked path/query variants instead of concrete URLs",
+    )
+    parser.add_argument(
+        "--detailed", action="store_true",
+        help="Emit one item per operation: method, url, path, params (path/query/header/body) and a body sample",
     )
     add_header_arg(parser)
     add_common_args(parser)
@@ -51,6 +57,13 @@ def run(args) -> int:
     if not _openapi.is_spec(spec):
         dbg("response is not a Swagger/OpenAPI spec")
         output_result([], args.output)
+        return 0
+
+    if args.detailed:
+        set_output_kind("items")
+        items = _openapi.detailed_operations(spec, spec_url=target)
+        dbg(f"{len(items)} operation(s)")
+        output_result(items, args.output)
         return 0
 
     urls = _openapi.endpoint_urls(spec, spec_url=target, fuzzable=args.fuzzable)

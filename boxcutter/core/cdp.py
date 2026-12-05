@@ -113,8 +113,12 @@ class Chrome:
     """A headless chromium page driven over CDP. Context manager; one tab."""
 
     def __init__(self, headers: dict | None = None, timeout: int = 45, debug=lambda _m: None,
-                 viewport: tuple | None = None, proxy: str | None = None):
+                 viewport: tuple | None = None, proxy: str | None = None,
+                 header_hosts: set | None = None):
         self.headers = headers or {}
+        # Hosts the extra headers (auth!) may be sent to. None = every request (legacy). A set (exact names,
+        # or "*.example.com") scopes them: other hosts - CDNs, analytics, SSO - never see the session.
+        self.header_hosts = {h.lower() for h in header_hosts} if header_hosts is not None else None
         self.timeout = timeout
         self._dbg = debug
         # Optional upstream proxy (e.g. an intercepting proxy). Chromium already runs with
@@ -176,7 +180,10 @@ class Chrome:
         ua = self._real_user_agent()
         if ua:
             self._cmd("Network.setUserAgentOverride", {"userAgent": ua})
-        if self.headers:
+        if self.headers and self.header_hosts is not None:
+            # pause every request so headers are added per request, only for in-scope hosts
+            self._cmd("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        elif self.headers:
             self._cmd("Network.setExtraHTTPHeaders", {"headers": self.headers})
         if self.viewport:
             w, h = self.viewport
@@ -231,7 +238,31 @@ class Chrome:
         raise CDPError(f"chromium debug endpoint never came up on :{port} ({last})")
 
     # -- protocol ------------------------------------------------------------
+    def _headers_allowed(self, url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower()
+        for h in self.header_hosts or ():
+            if host == h or (h.startswith("*.") and (host == h[2:] or host.endswith(h[1:]))):
+                return True
+        return False
+
+    def _send(self, method: str, params: dict) -> None:
+        """Fire a command without waiting for its reply (the reply is dropped by whoever reads next)."""
+        self._id += 1
+        self._ws.send(json.dumps({"id": self._id, "method": method, "params": params}))
+
     def _on_event(self, method: str, params: dict) -> None:
+        if method == "Fetch.requestPaused":
+            req = params.get("request") or {}
+            cont = {"requestId": params.get("requestId")}
+            if self._headers_allowed(req.get("url") or ""):
+                merged = {str(k): str(v) for k, v in (req.get("headers") or {}).items()}
+                lower = {k.lower(): k for k in merged}
+                for k, v in self.headers.items():
+                    merged.pop(lower.get(k.lower(), k), None)
+                    merged[k] = v
+                cont["headers"] = [{"name": k, "value": v} for k, v in merged.items()]
+            self._send("Fetch.continueRequest", cont)
+            return
         if method == "Network.requestWillBeSent":
             rtype = (params.get("type") or "").lower()
             req = params.get("request") or {}
@@ -840,7 +871,7 @@ _SESSIONS: dict[str, Chrome] = {}
 
 def get_session(sid: str, headers: dict | None = None, timeout: int = 45,
                 debug=lambda _m: None, viewport: tuple | None = None,
-                proxy: str | None = None) -> tuple[Chrome, bool]:
+                proxy: str | None = None, header_hosts: set | None = None) -> tuple[Chrome, bool]:
     """The live Chrome for session id `sid`, opening one on first use (or if the previous one died). Returns
     (page, fresh) - fresh=True when it was just opened, so the caller knows to navigate to the start URL rather
     than continue from wherever the persistent session already is. `viewport` pins a fixed size + DPR=1 (used
@@ -852,7 +883,8 @@ def get_session(sid: str, headers: dict | None = None, timeout: int = 45,
     if page is not None:
         with contextlib.suppress(Exception):
             page.__exit__(None, None, None)
-    page = Chrome(headers=headers, timeout=timeout, debug=debug, viewport=viewport, proxy=proxy)
+    page = Chrome(headers=headers, timeout=timeout, debug=debug, viewport=viewport, proxy=proxy,
+                  header_hosts=header_hosts)
     page.__enter__()
     _SESSIONS[sid] = page
     return page, True

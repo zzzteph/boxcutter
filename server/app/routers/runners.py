@@ -13,14 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
+from .. import ingest
 from ..activity import log_activity
-from ..config import settings
 from ..db import get_session
-from ..diff import is_issue, item_value, upsert_finding, upsert_item
 from ..models import EnrollToken, Job, JobEvent, Runner, Scan, Target
-from ..notify import notify_findings
-from ..pipeline import expand, stage_argv
-from ..queue import claim_job, load_plan, maybe_finish_scan, on_scan_done, promote_items
+from ..pipeline import stage_argv
+from ..queue import claim_job, load_plan
 from ..security import current_runner, hash_token
 
 router = APIRouter(prefix="/runner", tags=["runner"])
@@ -135,75 +133,21 @@ class ResultIn(BaseModel):
 @router.post("/jobs/{job_id}/result")
 def job_result(job_id: int, body: ResultIn, runner: Runner = Depends(current_runner),
                session: Session = Depends(get_session)):
+    """Store a finished job's result and return at once; ingest.py processes it in the background (findings,
+    discovered items, next-stage jobs). Posting the same result again is harmless."""
     job = session.get(Job, job_id)
     if _stale(job, runner, body.token):
         raise HTTPException(404)
-    if job.status in ("cancelled", "done", "failed"):     # already resolved (stopped/deleted/reassigned)
+    if job.status not in ("claimed", "running"):        # already saved / resolved (stopped, deleted, reassigned)
         return {"ok": True, "ignored": True}
-    scan = session.get(Scan, job.scan_id)
-    target = session.get(Target, job.target_id)
-    if scan is None or target is None:
-        return {"ok": True, "ignored": True}
-    plan = load_plan(scan)
-    stage = plan[job.stage] if 0 <= job.stage < len(plan) else {}
-    kind = stage.get("kind", "")
-    env = body.envelope or {}
-    env_kind = str(env.get("kind") or "")
-    new_findings: list[dict] = []
-    produced: list = []
-    for f in env.get("data") or []:
-        # a tool that reports findings -> issues; anything else (urls / hosts / request objects) -> items that
-        # are listed in the scan's Assets AND flow into the next pipeline stage(s)
-        as_finding = (env_kind == "findings") if env_kind else (isinstance(f, dict) and is_issue(f))
-        if as_finding and isinstance(f, dict) and is_issue(f):
-            _, created = upsert_finding(session, job.scan_id, kind, target.value, f, run_no=job.run_no,
-                                        stage=job.stage)
-            if created:
-                new_findings.append({"severity": str(f.get("severity", "info")).title(),
-                                     "title": str(f.get("title", ""))[:200], "url": str(f.get("url", "")),
-                                     "target": target.value})
-            continue
-        for it in expand(f):
-            value = item_value(it)
-            if not value:
-                continue
-            produced.append(it)
-            upsert_item(session, job.scan_id, kind, target.value, value,
-                        label=str(it.get("title", ""))[:400] if isinstance(it, dict) else "",
-                        cls=str(it.get("cls", ""))[:120] if isinstance(it, dict) else "",
-                        run_no=job.run_no, stage=job.stage)
-    session.commit()
-    # fan the produced items out BEFORE this job is marked done, so the scan can never look "drained" while
-    # its next stage is still being enqueued
-    promote_items(session, scan, job.stage, produced)
-
-    if body.error:                                # retry a failed job up to the cap, else mark it failed
-        job.status = "pending" if job.attempts < settings.job_max_attempts else "failed"
-        if job.status == "pending":
-            job.runner_id = None
-    else:
-        job.status = "done"
-    job.error = body.error
+    job.result_json = json.dumps({"envelope": body.envelope or {}, "error": body.error})
     job.output = (body.report or "")[:20000]
+    job.error = body.error
+    job.status = "saving"
     job.finished_at = datetime.now(timezone.utc)
     session.add(job)
     session.commit()
-
-    if body.error:
-        if job.status == "pending":
-            log_activity(session, "job_retry", f"{target.value} failed — retrying (attempt {job.attempts})",
-                         scan_id=job.scan_id, runner_id=runner.id, severity="warn")
-        else:
-            log_activity(session, "job_failed", f"{target.value} failed after {job.attempts} attempts",
-                         scan_id=job.scan_id, runner_id=runner.id, severity="warn")
-    for f in new_findings:
-        if f["severity"] == "Critical":
-            log_activity(session, "new_critical", f"Critical: {f['title']} on {f['target']}",
-                         scan_id=job.scan_id, severity="critical")
-    if new_findings:
-        notify_findings(session, scan.name, new_findings)
-    if maybe_finish_scan(session, job.scan_id):
-        on_scan_done(session, session.get(Scan, job.scan_id))
+    ingest.wake()
     return {"ok": True}
 
 

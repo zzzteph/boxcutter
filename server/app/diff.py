@@ -76,6 +76,34 @@ def upsert_item(session: Session, scan_id: int, kind: str, target: str, value: s
     return True
 
 
+def upsert_items(session: Session, scan_id: int, kind: str, target: str, items: list[tuple],
+                 run_no: int = 0, stage: int = 0) -> int:
+    """Batch upsert_item for one job's result: `items` is [(value, label, cls)]. A few queries per 500 items
+    instead of two per item - a web-archive job can return thousands. Returns how many rows were new."""
+    at = datetime.now(timezone.utc)
+    rows: dict[str, tuple] = {}
+    for value, label, cls in items:
+        if value:
+            rows.setdefault(item_fingerprint(target, value), (value, label, cls))
+    fps = list(rows)
+    n = 0
+    for i in range(0, len(fps), 500):
+        chunk = fps[i:i + 500]
+        have = dict(session.exec(select(ScanItem.fingerprint, ScanItem.id).where(
+            ScanItem.scan_id == scan_id, ScanItem.fingerprint.in_(chunk))).all())
+        if have:
+            session.execute(update(ScanItem).where(ScanItem.id.in_(list(have.values())))
+                            .values(last_seen=at, run_no=run_no))
+        new = [{"scan_id": scan_id, "target": target[:1024], "template_kind": kind, "fingerprint": fp,
+                "value": rows[fp][0][:2048], "asset_type": classify_asset(rows[fp][0]),
+                "label": (rows[fp][1] or "")[:400], "cls": (rows[fp][2] or "")[:120], "stage": stage,
+                "run_no": run_no, "first_seen": at, "last_seen": at} for fp in chunk if fp not in have]
+        if new:
+            session.bulk_insert_mappings(ScanItem, new)
+            n += len(new)
+    return n
+
+
 def _aware(dt: datetime | None) -> datetime | None:
     """SQLite hands datetimes back naive; treat stored times as UTC so comparisons are safe."""
     if dt is not None and dt.tzinfo is None:
@@ -144,6 +172,24 @@ def reconcile_run(session: Session, scan_id: int, run_no: int, cutoff: datetime 
         # every (step, target) this run positively re-checked: its job finished successfully
         checked = set(session.exec(select(Job.stage, Target.value).join(Target, Target.id == Job.target_id).where(
             Job.scan_id == scan_id, Job.run_no == run_no, Job.status == "done")).all())
+        # a sql-leads step (sqlmap) only runs when fuzz flags SQL injection: a fuzz job that finished clean
+        # re-checked that target for the sqlmap step too, so an old sqlmap finding there is gone
+        from .models import Scan
+        from .pipeline import SEED, lead_value
+        scan = session.get(Scan, scan_id)
+        try:
+            plan = json.loads(scan.plan_json or "[]") if scan else []
+        except Exception:  # noqa: BLE001
+            plan = []
+        lead_kids: dict[int, list[int]] = {}
+        for i, st in enumerate(plan if isinstance(plan, list) else []):
+            if st.get("input") == "sql-leads":
+                for p in st.get("from", []):
+                    if p != SEED:
+                        lead_kids.setdefault(p, []).append(i)
+        for stage, value in list(checked):
+            for kid in lead_kids.get(stage, []):
+                checked.add((kid, lead_value(value)))
         stale = session.exec(select(Finding.id, Finding.stage, Finding.target, Finding.severity, Finding.title).where(
             Finding.scan_id == scan_id, Finding.last_seen < cut)).all()
         gone = [r for r in stale if (r[1], r[2]) in checked]

@@ -12,8 +12,11 @@ Each corpus entry carries a copy-paste curl + raw Burp request (core.repro), and
 every param seen, its inferred type (id/uuid/email/enum/text) and where it lives - so `fuzz`/`api-map`/`sqlmap`/
 `graphql-audit` can consume the output directly. Optional --har writes a Burp-importable HAR.
 
-Safety: it never clicks logout/delete/pay/etc, never fires a raw DELETE, uses throwaway form values, stays in
-scope, and is bounded by --max-pages/--max-actions/--max-time. Full-image tool: needs chromium +
+Safety: it never clicks logout/delete/pay/etc, never follows a logout/delete-looking LINK either (plus any
+--exclude regex), never fires a raw DELETE, uses throwaway form values, stays in scope, and is bounded by
+--max-pages/--max-actions/--max-time. --read-only goes further: only search-like inputs are filled and
+submitted, and save/post/add/create/update-style controls are not clicked. -H headers (a session) go only to
+the target host and --scope hosts, never to third parties the page loads. Full-image tool: needs chromium +
 websocket-client; degrades gracefully without.
 """
 from __future__ import annotations
@@ -41,6 +44,17 @@ _SKIP_WORDS = ("logout", "log out", "sign out", "signout", "delete", "remove", "
 # Cookie/consent banner acceptors - dismissed so the crawl proceeds instead of stalling behind a modal.
 _CONSENT = ("accept all", "allow all", "accept cookies", "i agree", "agree", "got it", "ok, got it",
             "accept", "allow", "continue", "understand")
+
+# Links never followed (matched on path + query): navigating to them ends the session or changes state.
+_DANGER_URL = re.compile(
+    r"(?:^|[/_.?&=-])(log-?out|log-?off|sign-?out|signoff|exit|delete|remove|destroy|unsubscribe|deactivate|"
+    r"revoke|disconnect|reset|wipe|purge|cancel)(?:$|[/_.?&=-])", re.I)
+# Extra labels skipped in --read-only mode: controls that usually write.
+_WRITE_WORDS = ("save", "submit", "post", "publish", "comment", "reply", "add", "create", "new ", "update",
+                "edit", "apply", "follow", "like", "vote", "share", "upload", "invite", "order", "book",
+                "reserve", "subscribe", "register", "sign up", "join", "rate", "review", "report", "flag")
+# In --read-only mode only inputs that look like search/filter boxes are filled and submitted.
+_SEARCHY = re.compile(r"search|query|\bq\b|filter|find|keyword|lookup", re.I)
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _HEXID = re.compile(r"^[0-9a-f]{16,}$", re.I)
@@ -71,6 +85,12 @@ def add_arguments(parser) -> None:
     parser.add_argument("--timeout", type=int, default=45, help="Per-page load timeout (seconds).")
     parser.add_argument("--include-assets", dest="include_assets", action="store_true",
                         help="Include static assets (images/css/fonts) in the corpus (default: skipped).")
+    parser.add_argument("--exclude", dest="exclude", action="append", default=[], metavar="REGEX",
+                        help="Never visit URLs matching this regex (repeatable). Logout/delete-looking links are "
+                             "always skipped.")
+    parser.add_argument("--read-only", dest="read_only", action="store_true",
+                        help="Avoid state changes: fill and submit only search-like inputs, and skip controls "
+                             "labelled save/post/add/create/update/etc.")
     parser.add_argument("--har", dest="har", default=None, metavar="FILE",
                         help="Also write a HAR of every captured request (importable into Burp).")
     add_header_arg(parser)
@@ -204,12 +224,29 @@ def _dismiss_consent(page, dbg) -> None:
             pass
 
 
-def _auto_fill(page, budget, dbg) -> int:
+_INPUTS_JS = ("Array.from(document.querySelectorAll(" + json.dumps(Chrome._FILLABLE_SEL) + "))"
+              ".filter(e=>!e.value && e.offsetParent!==null)")
+# name/placeholder/aria/type of the next empty input ('' when none is left)
+_NEXT_INPUT_SIG_JS = ("(()=>{const e=" + _INPUTS_JS + "[0]; if(!e) return '';"
+                      "return [e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.type,e.getAttribute('role')]"
+                      ".filter(Boolean).join(' ') || 'input';})()")
+# skip the next empty input without filling it
+_MARK_NEXT_INPUT_JS = ("(()=>{const e=" + _INPUTS_JS + "[0]; if(e) e.setAttribute('data-bc-done','1');})()")
+
+
+def _auto_fill(page, budget, dbg, read_only=False) -> int:
     """Type a throwaway value into empty text-like inputs and press Enter - reaches the 'enter your address'
-    style APIs a click alone never triggers."""
+    style APIs a click alone never triggers. In read-only mode only search-like inputs are touched."""
     filled = 0
     for _ in range(6 if budget <= 0 else min(6, budget)):
         try:
+            if read_only:
+                sig = page.eval(_NEXT_INPUT_SIG_JS) or ""
+                if sig is None or sig == "":
+                    break
+                if not _SEARCHY.search(sig):
+                    page.eval(_MARK_NEXT_INPUT_JS)
+                    continue
             val = page.fill_nth(0)
         except CDPError:
             break
@@ -224,7 +261,7 @@ def _auto_fill(page, budget, dbg) -> int:
     return filled
 
 
-def _auto_click(page, budget, dbg, deadline=None) -> int:
+def _auto_click(page, budget, dbg, deadline=None, read_only=False) -> int:
     """Click through live clickable elements up to the budget (0 = unlimited), peeking each label first so a
     destructive control (logout/delete/pay/...) is skipped WITHOUT ever being clicked. Stops at `deadline` so
     an unlimited budget can never spin forever on a page that keeps revealing new controls."""
@@ -234,7 +271,8 @@ def _auto_click(page, budget, dbg, deadline=None) -> int:
             if page.clickable(1) < 1:
                 break
             label = (page.peek_nth(0) or "").lower()
-            if label and any(w in label for w in _SKIP_WORDS):
+            words = _SKIP_WORDS + _WRITE_WORDS if read_only else _SKIP_WORDS
+            if label and any(w in label for w in words):
                 page.mark_done(0)
                 continue
             page.click_nth(0)
@@ -247,6 +285,15 @@ def _auto_click(page, budget, dbg, deadline=None) -> int:
 
 def _in_scope(url: str, scope: set) -> bool:
     return (urlparse(url).hostname or "") in scope
+
+
+def _allowed(url: str, exclude: list) -> bool:
+    """False for links that would end the session or change state, or that match an --exclude regex."""
+    u = urlparse(url)
+    tail = u.path + ("?" + u.query if u.query else "")
+    if _DANGER_URL.search(tail):
+        return False
+    return not any(rx.search(url) for rx in exclude)
 
 
 def _crawl(page, target, opts, dbg, navigate=True) -> None:
@@ -276,17 +323,19 @@ def _crawl(page, target, opts, dbg, navigate=True) -> None:
         visited += 1
         dbg(f"harvest: [{visited}/{max_pages or '∞'}] {url}")
         _dismiss_consent(page, dbg)
-        _auto_fill(page, opts["max_actions"], dbg)
-        _auto_click(page, opts["max_actions"], dbg, deadline)
+        ro = opts.get("read_only", False)
+        _auto_fill(page, opts["max_actions"], dbg, read_only=ro)
+        _auto_click(page, opts["max_actions"], dbg, deadline, read_only=ro)
         try:
             page.scroll("bottom")
             page.wait(300)
         except CDPError:
             pass
         # enqueue new in-scope links: anchors + router-link controls + shadow DOM + same-origin iframes
+        exclude = opts.get("exclude") or []
         for link in _deep_links(page):
             tmpl = _template(link)
-            if tmpl not in queued and _in_scope(link, scope):
+            if tmpl not in queued and _in_scope(link, scope) and _allowed(link, exclude):
                 queued.add(tmpl)
                 frontier.append(link)
         # a click may have SPA-navigated to a route with no link - enqueue wherever we ended up
@@ -294,7 +343,7 @@ def _crawl(page, target, opts, dbg, navigate=True) -> None:
             cur = page.current_url().split("#")[0]
         except CDPError:
             cur = ""
-        if cur and _in_scope(cur, scope) and _template(cur) not in queued:
+        if cur and _in_scope(cur, scope) and _allowed(cur, exclude) and _template(cur) not in queued:
             queued.add(_template(cur))
             frontier.append(cur)
     dbg(f"harvest: crawled {visited} state(s), frontier left {len(frontier)}")
@@ -400,19 +449,28 @@ def run(args) -> int:
     cap = [h.strip().lower() for h in (args.capture_hosts or []) if h.strip()]
     if cap:                                   # always keep the UI host + crawl scope alongside the given hosts
         cap = list(dict.fromkeys(cap + [(urlparse(target).hostname or "").lower()] + scope))
+    try:
+        exclude = [re.compile(x, re.I) for x in (args.exclude or [])]
+    except re.error as exc:
+        output_result([], args.output, f"Invalid --exclude regex: {exc}")
+        return 1
     opts = {"scope": scope, "max_pages": args.max_pages, "max_actions": args.max_actions,
-            "max_time": args.max_time, "include_assets": args.include_assets, "capture_hosts": cap}
+            "max_time": args.max_time, "include_assets": args.include_assets, "capture_hosts": cap,
+            "exclude": exclude, "read_only": args.read_only}
+    # session headers only ever go to the target + declared scope, never to CDNs/analytics/SSO
+    header_hosts = {(urlparse(target).hostname or "").lower(), *scope}
 
     sid = (getattr(args, "session", None) or "").strip()
     try:
         if sid:
-            page, fresh = get_session(sid, headers=headers, timeout=args.timeout, debug=dbg)
+            page, fresh = get_session(sid, headers=headers, timeout=args.timeout, debug=dbg,
+                                      header_hosts=header_hosts)
             _crawl(page, target, opts, dbg, navigate=fresh)
             items, catalog, stats = _build(page, opts)
             if args.har:
                 _write_har(page, args.har, opts["capture_hosts"])
         else:
-            with Chrome(headers=headers, timeout=args.timeout, debug=dbg) as page:
+            with Chrome(headers=headers, timeout=args.timeout, debug=dbg, header_hosts=header_hosts) as page:
                 _crawl(page, target, opts, dbg, navigate=True)
                 items, catalog, stats = _build(page, opts)
                 if args.har:

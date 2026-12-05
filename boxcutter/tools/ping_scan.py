@@ -57,6 +57,10 @@ def run(args) -> int:
     result = process.run(cmd, timeout=args.timeout)
     if not result.successful():
         dbg(f"nmap exited non-zero ({result.returncode}); parsing whatever was captured.")
+    err = process.failure(result, "nmap", bool((result.stdout or "").strip()), args.timeout)
+    if err:
+        output_result([], args.output, err)
+        return 1
     hosts = _parse(result.stdout or "")
     dbg(f"ping-scan: {len(hosts)} host(s) up")
     output_result(hosts, args.output)
