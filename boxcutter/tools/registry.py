@@ -20,6 +20,7 @@ from . import (
     liveless,
     nuclei,
     ping_scan,
+    request,
     scan_secrets,
     sqlmap,
     subfinder,
@@ -48,6 +49,8 @@ TOOLS = [
     nuclei,
     sqlmap,
     fuzz,
+    # Raw requests
+    request,
     # Secrets
     scan_secrets,
     # API specs

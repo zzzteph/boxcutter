@@ -3,12 +3,14 @@
 Unlike the generic ``fuzz`` (which blasts params/path/body), this speaks GraphQL:
 it runs posture checks, then uses introspection to build *valid* queries and
 inject into individual scalar arguments, judging hits with the same error/time/
-reflection signals fuzz uses. Mutations are only ever **dry-probed** (sent
-deliberately invalid) so nothing is actually executed.
+reflection signals fuzz uses. Mutations are NOT sent by default: a GraphQL
+server only reaches the resolver (where auth lives) by executing it, so there is
+no harmless probe. ``--probe-mutations`` opts in to calling each mutation with no
+arguments, skipping names that look destructive (delete, logout, reset, ...).
 
 Checks: introspection enabled, queries over GET (CSRF), unbounded batching/aliasing,
 verbose errors / secrets in errors, argument injection (SQLi/SSTI/error), and
-exposed/unauthenticated mutations (dry-probe).
+exposed/unauthenticated mutations (opt-in: --probe-mutations, state-changing).
 """
 from __future__ import annotations
 
@@ -34,12 +36,20 @@ _SQL_ERR = re.compile(
 _SECRET = re.compile(
     r"secret|password|api[_-]?key|jwt|aws_|akia[0-9a-z]{16}|sk_live_|private[_-]?key|"
     r"traceback|stack trace|at [\w.$]+\(", re.I)
+# Mutations never called even with --probe-mutations: running them could destroy data or end sessions.
+_DANGEROUS = re.compile(
+    r"delete|remove|destroy|drop|purge|wipe|clear|reset|revoke|cancel|disable|deactivate|ban|block|"
+    r"logout|log_out|signout|sign_out|terminate|close|archive|unsubscribe|transfer|withdraw|pay|charge|refund|"
+    r"send|invite|import|truncate|kill|shutdown|restart", re.I)
 INTROSPECTION = '{__schema{queryType{name} mutationType{name} types{name kind fields{name args{name type{name kind ofType{name kind}}} type{name kind ofType{name kind}}}}}}'
 
 
 def add_arguments(parser) -> None:
     parser.add_argument("target", help="GraphQL endpoint URL, e.g. https://api.foo.com/graphql")
     parser.add_argument("--timeout", type=int, default=15, help="Per-request timeout (s)")
+    parser.add_argument("--probe-mutations", action="store_true",
+                        help="Call each mutation with no arguments to see if it runs without auth. "
+                             "This EXECUTES them (destructive-looking names are skipped).")
     add_header_arg(parser)
     add_common_args(parser)
 
@@ -62,7 +72,10 @@ def run(args) -> int:
     if schema:
         _check_secret_fields(ctx, schema, findings)
         _check_arg_injection(ctx, schema, findings)
-        _check_mutations(ctx, schema, findings)
+        if args.probe_mutations:
+            _check_mutations(ctx, schema, findings)
+        else:
+            dbg("mutations not probed (pass --probe-mutations to execute them)")
     else:
         dbg("introspection off - skipping schema-guided checks")
 
@@ -272,7 +285,10 @@ def _check_mutations(ctx, schema, findings):
         return
     exposed = []
     for f in _fields_of(schema, mtype):
-        # Dry-probe the mutation with NO arguments (nothing executes destructively). We can only claim it is
+        if _DANGEROUS.search(f["name"]):
+            ctx.dbg(f"skipping destructive-looking mutation {f['name']}")
+            continue
+        # Call the mutation with NO arguments (this executes it - opt-in only). We can only claim it is
         # unauthenticated if the resolver was actually REACHED without an auth error: an auth error means it
         # is gated (good), and a required-arg VALIDATION error is returned pre-auth so it proves nothing.
         doc = _json(ctx.gql("mutation { %s }" % f["name"]))
@@ -287,7 +303,7 @@ def _check_mutations(ctx, schema, findings):
     if exposed:
         findings.append(_finding(
             "high", "GraphQL mutations executable without authentication",
-            "These mutations were dry-probed with no arguments and returned WITHOUT an auth error or a "
+            "These mutations were called with no arguments and returned WITHOUT an auth error or a "
             "required-argument validation error - so the resolver was reached unauthenticated:\n  "
             + ", ".join(exposed[:20])
             + "\nReview them for authorization and abuse (e.g. privilege change, content edit).",

@@ -23,7 +23,7 @@ REQUIREMENTS: dict[str, str] = {
     "katana-crawl": "katana",
     "nuclei": "nuclei",
     "sqlmap": "/usr/share/sqlmap/sqlmap.py",
-    "harvest": "chromium-browser|chromium",
+    "harvest": "env:CHROMIUM_PATH|chromium-browser|chromium",
 }
 
 
@@ -37,6 +37,9 @@ def available(requirement: str | None) -> bool:
         return True
     if "|" in requirement:                     # alternatives, e.g. "chromium-browser|chromium"
         return any(available(r) for r in requirement.split("|"))
+    if requirement.startswith("env:"):         # a path given in an env var (e.g. CHROMIUM_PATH)
+        path = os.environ.get(requirement[4:], "")
+        return bool(path) and os.path.exists(path)
     if requirement.startswith("py:"):          # a Python module (e.g. py:playwright)
         import importlib.util
         return importlib.util.find_spec(requirement[3:]) is not None

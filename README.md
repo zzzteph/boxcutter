@@ -55,13 +55,22 @@ boxcutter env-takeover example.com          # subdomain takeover sweep
 # secrets in JavaScript
 boxcutter secrets-scan example.com
 
+# one request, replayed as several sessions and compared (access control checks)
+boxcutter request "https://app.example.com/api/orders/1042" --roles-file roles.json --role alice --role bob --role anon
+boxcutter request "https://app.example.com/api/orders/1042" --path-seg 2=1043 --grep '"email"'
+
 # run any bundled binary natively
 boxcutter raw nuclei -u https://example.com -t cves
 ```
 
 **Tools:** `subfinder` `dnsx` `dns-brute` `ping-scan` `httpx` `liveless` `wayback` `wayback-domains` ·
-`katana-crawl` `harvest` `js-endpoints` · `nuclei` `sqlmap` `fuzz` · `scan-secrets` · `swagger-specs`
-`swagger-endpoints` · `graphql-detect` `graphql-audit`. Only the tools the bundled workflows use ship.
+`katana-crawl` `harvest` `js-endpoints` · `nuclei` `sqlmap` `fuzz` · `request` · `scan-secrets` · `swagger-specs`
+`swagger-endpoints` · `graphql-detect` `graphql-audit`.
+
+Safe by default: `harvest` never follows logout/delete-looking links (add more with `--exclude REGEX`),
+`--read-only` makes it fill only search boxes and skip save/post/add-style buttons, and `-H` session headers
+go only to the target and `--scope` hosts, never to CDNs or analytics. `graphql-audit` lists but does not call
+mutations unless you pass `--probe-mutations`.
 
 **Templates** (YAML workflows of the engine): `web-full` `web-scan` `web-nuclei` `web-fuzz` `web-sqlmap` `spa-scan` `endpoint-scan` `web-crawl`
 `swagger-scan` `swagger-fuzz` `graphql-scan` `secrets-scan` `wayback-scan` `wayback-fuzz` `recon` `recon-http`
