@@ -22,6 +22,10 @@ HELP = "Run sqlmap SQL injection scanner against a target URL."
 SQLMAP = "/usr/share/sqlmap/sqlmap.py"
 _ANSI = re.compile(r"\033\[[0-9;]*m")
 _BLOCK = re.compile(r"^---$(.*?)^---$", re.M | re.S)
+# [CRITICAL] lines that mean the target was never actually tested (as opposed to "not injectable")
+_NO_TEST = re.compile(r"\[CRITICAL\] (can't establish SSL connection|unable to connect to the target URL|"
+                      r"connection (timed out|refused|reset)[^\n]*|.*(host|address)[^\n]*(unknown|could not be resolved)"
+                      r"[^\n]*|.*WAF/IPS[^\n]*|page not found \(404\)[^\n]*|.*not stable[^\n]*)", re.I)
 
 
 def add_arguments(parser) -> None:
@@ -84,6 +88,11 @@ def run(args) -> int:
     fsutil.remove_dir(artifact_dir)
 
     findings = _parse_findings(output, target)
+    blocked = _NO_TEST.search(output)
+    if blocked and not findings:
+        # sqlmap never got to test (no connection, TLS failure, WAF): that is not "not injectable"
+        output_result([], args.output, f"sqlmap could not test the target: {blocked.group(0)[:200]}")
+        return 1
     raw_detections = len(_BLOCK.findall(output))
     if raw_detections and not findings:
         dbg(f"Discarded {raw_detections} unverified detection(s): sqlmap could not read the DB version/banner "
