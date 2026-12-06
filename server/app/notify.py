@@ -105,12 +105,12 @@ def notify_findings(session: Session, scan_name: str, findings: list[dict]) -> N
     threading.Thread(target=run, daemon=True).start()
 
 
-def notify_scan_done(session: Session, scan: Scan, stats: dict) -> None:
+def notify_scan_done(session: Session, scan: Scan, stats: dict, run_no: int | None = None) -> None:
     ns = settings_of(session)
     ch = _channels(ns)
     if not (ch and ns.scan_done):
         return
-    text = (f"✅ boxcutter: scan '{scan.name}' (run #{scan.run_no}) finished — "
+    text = (f"✅ boxcutter: scan '{scan.name}' (run #{run_no or scan.run_no}) finished — "
             f"{stats.get('new', 0)} new, {stats.get('open', 0)} still open, {stats.get('removed', 0)} no longer found")
     gone = stats.get("removed_list") or []
     if gone:

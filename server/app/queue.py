@@ -287,11 +287,12 @@ def on_scan_done(session: Session, scan: Scan, run_no: int) -> None:
         session.refresh(scan)
         if scan.status != "done" or scan.run_no != run_no:
             return
-        stats = reconcile_run(session, scan.id, scan.run_no, scan.last_run_at)
+        stats = reconcile_run(session, scan.id, run_no, scan.last_run_at)
         scan.removed_last_run = stats["removed"]
         session.add(scan)
         session.commit()
-    msg = f"Scan '{scan.name}' run #{scan.run_no} done — {stats['new']} new, {stats['open']} still open"
+    # `scan` may already belong to a newer run here (the lock is released): name the run that finished
+    msg = f"Scan '{scan.name}' run #{run_no} done — {stats['new']} new, {stats['open']} still open"
     if stats["removed"]:
         msg += f", {stats['removed']} no longer found (removed)"
     if stats["unconfirmed"]:
@@ -304,7 +305,7 @@ def on_scan_done(session: Session, scan: Scan, run_no: int) -> None:
         log_activity(session, "finding_removed", f"…and {len(stats['removed_list']) - 20} more no longer found",
                      scan_id=scan.id)
     try:
-        notify_scan_done(session, scan, stats)
+        notify_scan_done(session, scan, stats, run_no)
     except Exception:  # noqa: BLE001 - notifications are best-effort
         pass
 

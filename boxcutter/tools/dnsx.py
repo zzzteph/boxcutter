@@ -9,21 +9,28 @@ Add --wildcard (with one --domain, or a base inferred from the names) to DROP wi
 Light on the network: one CNAME query per name decides (see resolve()), so a name costs 1-2 queries (dnsx asks
 again when an answer is empty) - about 2,000 for a 1,000-word brute-force of a normal domain. Throttled by
 default: --rate names per second; dnsx itself runs 100 threads with no limit, a burst that floods a home or
-office network. The process timeout grows with the number of names so a throttled run is not cut short.
+office network. --timeout bounds the whole run, all passes together (callers size their own limits from it); it
+grows with the number of names so a throttled run is not cut short.
 
 Every name is accounted for: NOERROR means it exists, NXDOMAIN that it does not, and a name the resolver refused,
 failed (SERVFAIL) or never answered - also when asked a second time - was NOT checked: a run with such names is
 an error (exit 1) whose data holds the names that did resolve and whose ``unchecked`` lists the others, never a
 quiet "does not resolve". So is a run that was cut short or crashed. Input lines that cannot be a hostname
 (blank, comments, empty labels, labels over 63 characters) are skipped - they cannot resolve; Unicode names are
-asked in their xn-- form. --wildcard filters only the names that resolve, and keeps only names with an address
+asked in their xn-- form (IDNA2008/UTS#46, as browsers map them). --wildcard filters only the names that resolve, and keeps only names with an address
 (dnsx -wd drops an alias whose target is gone)."""
 
 from __future__ import annotations
 
 import os
 import re
+import time
 from urllib.parse import urlsplit
+
+try:                       # IDNA2008 + UTS#46, as browsers and registries map names; a dependency of requests
+    import idna as _idna
+except ImportError:        # pragma: no cover - then Python's own codec (IDNA2003), minus what it maps differently
+    _idna = None
 
 from ..core import fsutil, process
 from ..core.args import add_common_args
@@ -37,6 +44,7 @@ HELP = ("Check which names exist in DNS, brute-force a domain (--domain --wordli
 # every answer gets a line with its response code; anything else (or no line at all) means the name was not checked
 _RCODES = "noerror,nxdomain,servfail,refused,formerr,notimp"
 _SAMPLE = 5                # names asked again first when most failed, to tell a dead resolver from a broken zone
+_MIN_PASS = 5              # seconds: with less than this left of the run's time, a further pass is not started
 
 
 def add_arguments(parser) -> None:
@@ -53,7 +61,8 @@ def add_arguments(parser) -> None:
                         help=f"names checked per second, 1-2 DNS queries each [{DEFAULT_RATE}]; "
                              "0 = unthrottled (dnsx's 100-thread burst)")
     parser.add_argument("--timeout", type=int, default=120,
-                        help="Process timeout in seconds (raised automatically to fit --rate and the name count)")
+                        help="Time limit for the whole run in seconds (raised automatically to fit --rate and the "
+                             "name count; names the time ran out for are reported as unchecked)")
     add_common_args(parser)
 
 
@@ -91,8 +100,14 @@ def hostname(value: str) -> str:
     s = _PORT.sub("", s).strip(".")
     if s and not s.isascii():
         try:
-            s = s.encode("idna").decode("ascii")
-        except UnicodeError:
+            if _idna is not None:
+                s = _idna.uts46_remap(s, std3_rules=False, transitional=False)
+                s = ".".join(lb if lb.isascii() else _idna.encode(lb).decode("ascii") for lb in s.split("."))
+            elif any(ch in s for ch in "\u00df\u03c2\u200c\u200d"):
+                return ""      # IDNA2003 turns ß, ς and the joiners into a different name (faß.de -> fass.de)
+            else:
+                s = s.encode("idna").decode("ascii")
+        except UnicodeError:   # idna's errors are UnicodeErrors too
             return ""
     s = s.lower()
     if not s or len(s) > 253 or not all(_LABEL.fullmatch(lb) for lb in s.split(".")):
@@ -172,8 +187,9 @@ def _failed(result, timeout: int) -> str | None:
     return None
 
 
-def _run_dnsx(names: list[str], flags: list[str], rate: int, timeout: int, dbg) -> tuple:
-    """One dnsx pass over `names`: (process result, what it printed, why it was cut short or None)."""
+def _run_dnsx(names: list[str], flags: list[str], rate: int, secs: int, dbg) -> tuple:
+    """One dnsx pass over `names`, killed after `secs`: (process result, what it printed, why it was cut short or
+    None)."""
     listf = fsutil.temp_file("dnsx_in_")
     with open(listf, "w", encoding="utf-8") as fh:
         fh.write("\n".join(names) + "\n")
@@ -181,7 +197,6 @@ def _run_dnsx(names: list[str], flags: list[str], rate: int, timeout: int, dbg) 
     cmd = ["dnsx", "-duc", "-silent", *flags, "-l", listf, "-o", out]
     if rate and rate > 0:
         cmd += ["-rl", str(rate)]
-    secs = time_for(len(names), rate, timeout)
     if dbg:
         dbg(f"Command: {process.format_command(cmd)}  (timeout {secs}s for {len(names)} name(s))")
     result = process.run(cmd, timeout=secs)
@@ -192,10 +207,10 @@ def _run_dnsx(names: list[str], flags: list[str], rate: int, timeout: int, dbg) 
     return result, (_complete_lines(result.stdout) if why else raw), why
 
 
-def _codes(names: list[str], flag: str, rate: int, timeout: int, dbg) -> tuple:
+def _codes(names: list[str], flag: str, rate: int, secs: int, dbg) -> tuple:
     """Ask dnsx one query type per name and read each name's response code:
     ({name: "NOERROR" | "NXDOMAIN" | other code | None for no reply}, why cut short or None)."""
-    _r, text, why = _run_dnsx(names, ["-rcode", _RCODES, flag], rate, timeout, dbg)
+    _r, text, why = _run_dnsx(names, ["-rcode", _RCODES, flag], rate, secs, dbg)
     resolved, nx, bad = _sort_answers(text)
     code: dict = {n: None for n in names}
     code.update({n: "NXDOMAIN" for n in nx if n in code})
@@ -216,25 +231,51 @@ def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, ra
     target is gone (a takeover candidate, which an A query would call NXDOMAIN) - and NXDOMAIN means it does not.
     (dnsx reports the code of the last query type it sends, so asking A+AAAA+CNAME gave this same code for three
     times the queries.) A server that mishandles CNAME queries (RFC 4074) answers SERVFAIL or NOTIMP, and a reply
-    can get lost: those names are asked once more, for A - unless most names failed, which is the resolver
-    refusing or failing, not one server. Wildcard filtering (dnsx -wd) then runs only on the names that resolve,
-    so a refused or failed name is reported as unchecked instead of vanishing in it."""
-    code, why = _codes(names, "-cname", rate, timeout, dbg)
+    can get lost: those names are asked again with an A query, which also carries an alias - unless most names
+    failed, which is the resolver refusing or failing, not one server. Wildcard filtering (dnsx -wd) then runs only
+    on the names that resolve, so a refused or failed name is reported as unchecked instead of vanishing in it.
+
+    All passes share one time limit, `timeout` raised to fit the names (twice over with `wildcard_base`, for the
+    filtering pass): callers size their own limit from it, so the run must not outlast it."""
+    budget = time_for(len(names) * (2 if wildcard_base else 1), rate, timeout)
+    end = time.monotonic() + budget
+
+    def left() -> int:
+        return int(end - time.monotonic())
+
+    code, why = _codes(names, "-cname", rate, budget, dbg)
     usable = ("NOERROR", "NXDOMAIN")
     again = [] if why else [n for n in names if code[n] not in usable]
-    if again and len(again) * 2 >= len(names):
+    notes = []
+    if again and len(again) * 2 >= len(names) and left() >= _MIN_PASS:
         # most names failed: the resolver refusing or down (asking again would only double that), or a zone whose
         # servers cannot answer CNAME queries - a few A queries tell which
-        sample, again = again[:_SAMPLE], again[_SAMPLE:]
-        code_s, _ = _codes(sample, "-a", rate, timeout, dbg)
-        code.update({n: c for n, c in code_s.items() if c in usable})
+        code_s, _ = _codes(again[:_SAMPLE], "-a", rate, left(), dbg)
         if not any(c in usable for c in code_s.values()):
             again = []
-    if again:
+    if again and left() >= _MIN_PASS:
         if dbg:
             dbg(f"asking {len(again)} name(s) with no usable answer again (A query)")
-        code2, _why2 = _codes(again, "-a", rate, timeout, dbg)
-        code.update({n: c for n, c in code2.items() if c in usable})
+        # An A query's NXDOMAIN does not mean the name is missing: an alias whose target is gone answers NXDOMAIN
+        # with the alias in the answer. So first the names whose A answer carries an address or an alias (dnsx
+        # prints a name when either is there; its CNAME query may fail again, the A query's answer still counts)...
+        _r, text, why1 = _run_dnsx(again, ["-a", "-cname"], rate, left(), dbg)
+        seen = set(again)
+        found = [n for n in _sort_answers(text)[0] if n in seen]
+        code.update({n: "NOERROR" for n in found})
+        rest = [n for n in again if n not in set(found)]
+        if rest and left() >= _MIN_PASS:
+            # ...then the codes of the rest: NOERROR without an address (a name with other records only) exists,
+            # and NXDOMAIN is believed only when the pass above ran to the end and showed no alias for it
+            code2, why2 = _codes(rest, "-a", rate, left(), dbg)
+            ok = usable if not why1 else ("NOERROR",)
+            code.update({n: c for n, c in code2.items() if c in ok})
+            if why1 or why2:
+                notes.append(f"not all asked again: {why1 or why2}")
+        elif rest:
+            notes.append(f"not all asked again: the {budget}s time limit ran out")
+    elif again:
+        notes.append(f"not asked again: the {budget}s time limit ran out")
     resolved = [n for n in names if code[n] == "NOERROR"]
     res = {"resolved": resolved, "unchecked": [], "lost": 0, "filtered": 0, "why": why, "detail": ""}
     if why:
@@ -244,9 +285,14 @@ def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, ra
     for n in res["unchecked"]:
         c = code[n] or "no reply"
         counts[c] = counts.get(c, 0) + 1
-    res["detail"] = ", ".join(f"{c} for {k}" for c, k in sorted(counts.items(), key=lambda x: -x[1]))
+    detail = [f"{c} for {k}" for c, k in sorted(counts.items(), key=lambda x: -x[1])]
+    res["detail"] = ", ".join(detail + (notes if res["unchecked"] else []))
     if wildcard_base and resolved:
-        result, text, why = _run_dnsx(resolved, ["-a", "-wd", wildcard_base], rate, timeout, dbg)
+        if left() < _MIN_PASS:
+            res["why"] = (f"the {budget}s time limit ran out before wildcard DNS was filtered (the names listed are "
+                          "not filtered)")
+            return res
+        result, text, why = _run_dnsx(resolved, ["-a", "-wd", wildcard_base], rate, left(), dbg)
         if why:
             res["why"] = f"{why} while filtering wildcard DNS (the names listed are not filtered)"
             return res

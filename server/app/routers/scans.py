@@ -20,7 +20,7 @@ from ..pipeline import INPUTS, SEED, PlanError
 from ..cron import CronError, describe as describe_cron, validate as validate_cron
 from ..window import WindowError, info as window_info, normalize as normalize_window
 from ..queue import (enqueue_entry_stages, fire_scheduler, load_plan, maybe_finish_scan, next_run, on_scan_done,
-                     start_run)
+                     plan_lock, start_run)
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -418,12 +418,21 @@ def rerun(scan_id: int, session: Session = Depends(get_session)):
 def retry_failed(scan_id: int, session: Session = Depends(get_session)):
     """Queue this run's failed jobs again (fresh attempts). A finished or stopped scan resumes to run them."""
     scan = _scan_or_404(session, scan_id)
-    n = session.execute(update(Job).where(Job.scan_id == scan_id, Job.run_no == scan.run_no, Job.status == "failed")
-                        .values(status="pending", attempts=0, runner_id=None, error=None, finished_at=None)).rowcount
-    if n and scan.status in ("done", "stopped"):
-        scan.status, scan.finished_at = "running", None
-        session.add(scan)
+    # Under the plan lock, with the status read afresh inside it: a finish check landing between the requeue and
+    # the status change would leave a done scan holding pending jobs nothing claims.
     session.commit()
+    with plan_lock(scan_id):
+        session.commit()
+        session.refresh(scan)
+        n = session.execute(update(Job).where(Job.scan_id == scan_id, Job.run_no == scan.run_no,
+                                              Job.status == "failed")
+                            .values(status="pending", attempts=0, runner_id=None, error=None,
+                                    finished_at=None)).rowcount
+        if n:
+            session.execute(update(Scan).where(Scan.id == scan_id, Scan.status.in_(("done", "stopped")))
+                            .values(status="running", finished_at=None))
+        session.commit()
+        session.refresh(scan)
     if n:
         log_activity(session, "jobs_retried", f"Scan '{scan.name}': {n} failed job(s) queued again", scan_id=scan_id)
     return {"ok": True, "retried": n, "status": scan.status}
@@ -464,11 +473,20 @@ def _add(session: Session, scan: Scan, lines) -> dict:
     added = ingest_targets(session, scan.id, lines, seen=_existing_keys(session, scan.id))
     jobs = 0
     if added:
-        if scan.status in ("done", "stopped", "queued"):
-            scan.status, scan.finished_at = "running", None
-            session.add(scan)
+        # Under the plan lock, like start_run: a finish check (the sweeper, a result post) must not land between
+        # the new jobs and the scan running again - it would mark the scan done with those jobs pending, and
+        # nothing claims jobs of a scan that is not running. Commit first: no write transaction held while waiting.
+        session.commit()
+        with plan_lock(scan.id):
             session.commit()
-        jobs = enqueue_entry_stages(session, scan)
+            session.refresh(scan)
+            jobs = enqueue_entry_stages(session, scan)
+            if jobs:                             # only from these states, and only if still in one (stop() races)
+                session.execute(update(Scan).where(Scan.id == scan.id,
+                                                   Scan.status.in_(("done", "stopped", "queued")))
+                                .values(status="running", finished_at=None))
+                session.commit()
+            session.refresh(scan)
         log_activity(session, "targets_added", f"Added {added} target(s) to '{scan.name}' ({jobs} jobs)",
                      scan_id=scan.id)
         sch = session.get(Scheduler, scan.scheduler_id) if scan.scheduler_id else None
