@@ -68,16 +68,16 @@ boxcutter raw nuclei -u https://example.com -t cves
 `swagger-endpoints` · `graphql-detect` `graphql-audit`.
 
 Recon never brute-forces DNS: the built-in workflows find subdomains passively (subfinder, web archives) and
-`dnsx` only checks that those names exist - one job per name, one CNAME query each (two when the answer is empty;
+`dnsx` only checks that those names exist - one job per name, one A query each (two when the answer is empty;
 an alias whose target is gone still counts, so takeover checks see it). Run on a list (`dnsx --list FILE`), dnsx
 is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads with no limit, which floods a home
 or office network). `dns-brute` (about 2,000 queries for the bundled 1,000 words on a normal domain, about 4,000
 on a wildcard domain) runs only when you call it.
 
 Only a real "no such name" (NXDOMAIN) counts as "does not resolve". A name the resolver did not answer usably
-(SERVFAIL, REFUSED, no reply) is asked again with an A query, and stays *unchecked* if that gives no usable answer
-either - an NXDOMAIN to the A query counts only when its answer carries no alias, since an alias whose target is gone
-answers NXDOMAIN too. A run with unchecked names exits 1, `data` holds the names that did resolve and the
+(SERVFAIL, REFUSED, no reply) is asked again with a CNAME query, and stays *unchecked* if that gives no usable
+answer either. (An alias whose target is gone answers NXDOMAIN to its A query too: dnsx reads the alias from that same
+answer, so it counts as existing.) A run with unchecked names exits 1, `data` holds the names that did resolve and the
 envelope's `unchecked` lists the rest, so a refusing or overloaded resolver can never turn into "nothing resolves".
 `--timeout` bounds the whole run (raised to fit the names at `--rate`, twice over with `--wildcard`): names the
 time ran out for are unchecked too. The yaml `alive` step keeps hosts dnsx could not check. Unicode names are asked

@@ -1,6 +1,6 @@
 """dns-brute - subdomain brute-force with a bundled default wordlist (wraps dnsx).
 
-Active: about 2,000 DNS queries for the bundled 1,000 words on a normal domain (one CNAME query per word, asked
+Active: about 2,000 DNS queries for the bundled 1,000 words on a normal domain (one A query per word, asked
 twice when the answer is empty, plus a wildcard check of the names that resolve), and about 4,000 on a wildcard
 domain, where every word resolves. No built-in recon workflow runs it; call it on its own when you want it.
 Throttled like dnsx (--rate words/sec, 0 = unthrottled).

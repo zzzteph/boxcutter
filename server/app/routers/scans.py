@@ -333,9 +333,13 @@ def _delete_rows(session: Session, model, scan_id: int, batch: int = 5000) -> No
 def delete_scan(scan_id: int, session: Session = Depends(get_session)):
     scan = _scan_or_404(session, scan_id)
     name = scan.name
-    scan.status = "stopped"                    # stop claims + let agents drop in-flight jobs during the delete
-    session.add(scan)
     session.commit()
+    with plan_lock(scan_id):                   # like stop(): an add-targets in flight must not set it running again
+        session.commit()
+        session.refresh(scan)
+        scan.status = "stopped"                # stop claims + let agents drop in-flight jobs during the delete
+        session.add(scan)
+        session.commit()
     for model in (Finding, ScanItem, JobEvent, Job, Target, Activity):
         _delete_rows(session, model, scan_id)
     for sch in session.exec(select(Scheduler).where(Scheduler.scan_id == scan_id)).all():
@@ -390,12 +394,18 @@ def resume(scan_id: int, session: Session = Depends(get_session)):
 @router.post("/{scan_id}/stop")
 def stop(scan_id: int, session: Session = Depends(get_session)):
     scan = _scan_or_404(session, scan_id)
-    scan.status = "stopped"
-    scan.finished_at = datetime.now(timezone.utc)
-    session.add(scan)
-    session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
-                    .values(status="cancelled"))
+    # Under the plan lock: an add-targets or retry-failed that is queuing jobs right now finishes first and its jobs
+    # are cancelled here - landing between its jobs and its "running again", this Stop would be undone.
     session.commit()
+    with plan_lock(scan_id):
+        session.commit()
+        session.refresh(scan)
+        scan.status = "stopped"
+        scan.finished_at = datetime.now(timezone.utc)
+        session.add(scan)
+        session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
+                        .values(status="cancelled"))
+        session.commit()
     log_activity(session, "scan_stopped", f"Scan '{scan.name}' stopped", scan_id=scan_id, severity="warn")
     return {"ok": True, "status": scan.status}
 
@@ -470,6 +480,7 @@ def list_targets(scan_id: int, q: str | None = None, stage: int = SEED, limit: i
 
 
 def _add(session: Session, scan: Scan, lines) -> dict:
+    before = scan.status                         # as the user saw it when adding (the upload can take a while)
     added = ingest_targets(session, scan.id, lines, seen=_existing_keys(session, scan.id))
     jobs = 0
     if added:
@@ -480,8 +491,11 @@ def _add(session: Session, scan: Scan, lines) -> dict:
         with plan_lock(scan.id):
             session.commit()
             session.refresh(scan)
-            jobs = enqueue_entry_stages(session, scan)
-            if jobs:                             # only from these states, and only if still in one (stop() races)
+            # Stopped while these targets were being read in: the Stop wins - the targets stay on the scan for its
+            # next run, but nothing is queued (adding to a scan that was already stopped does resume it)
+            if not (scan.status == "stopped" and before != "stopped"):
+                jobs = enqueue_entry_stages(session, scan)
+            if jobs:                             # stop() takes the lock too: nothing changes the status meanwhile
                 session.execute(update(Scan).where(Scan.id == scan.id,
                                                    Scan.status.in_(("done", "stopped", "queued")))
                                 .values(status="running", finished_at=None))
