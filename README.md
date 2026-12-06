@@ -67,6 +67,11 @@ boxcutter raw nuclei -u https://example.com -t cves
 `katana-crawl` `harvest` `js-endpoints` · `nuclei` `sqlmap` `fuzz` · `request` · `scan-secrets` · `swagger-specs`
 `swagger-endpoints` · `graphql-detect` `graphql-audit`.
 
+Recon never brute-forces DNS: the built-in workflows find subdomains passively (subfinder, web archives) and
+`dnsx` only checks that those names resolve, throttled to 50 names a second (`--rate`; dnsx on its own fires
+100 threads with no limit, which floods a home or office network). `dns-brute` (about 3,000 queries per
+domain) runs only when you call it.
+
 Safe by default: `harvest` never follows logout/delete-looking links (add more with `--exclude REGEX`),
 `--read-only` makes it fill only search boxes and skip save/post/add-style buttons, and `-H` session headers
 go only to the target and `--scope` hosts, never to CDNs or analytics. `graphql-audit` lists but does not call
@@ -116,12 +121,12 @@ POST/PUT requests) to the steps wired after it, as soon as each job finishes.
 
 - **Every box is visible.** Built-in workflows are made of single tools only — nothing hides inside a nested box —
   so parallel branches are side by side on the graph (e.g. *Whole environment scan*: 29 steps).
-- **Merge** steps bring parallel steps together: one stream, duplicates dropped, no job of its own (e.g. subfinder,
-  web-archive hostnames and DNS brute-force → *All discovered hostnames*). A step with several inputs merges them
+- **Merge** steps bring parallel steps together: one stream, duplicates dropped, no job of its own (e.g. subfinder and
+  web-archive hostnames → *All discovered hostnames*). A step with several inputs merges them
   the same way.
 - **Typed wires.** A step gives hostnames or URLs and takes only what it can use: hostnames never go straight into a
-  URL step (httpx turns them into URLs), and hostnames from passive discovery (subfinder, dns-brute, web-archive
-  hostnames) always go through **dnsx** to be verified first. The builder won't draw a wire that breaks this — while
+  URL step (httpx turns them into URLs), and hostnames from discovery (subfinder, web-archive hostnames, dns-brute)
+  always go through **dnsx** to be verified first. The builder won't draw a wire that breaks this — while
   you drag, the steps that can take the data light up and the others say why not — and the server checks the same.
 - **SQL injection is double-checked:** a fuzz step's SQL-injection hits are only leads — wired into sqlmap
   ("SQL-injection leads"), sqlmap re-tests exactly those requests and its verdict is what gets reported.

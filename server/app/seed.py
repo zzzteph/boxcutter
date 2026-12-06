@@ -49,8 +49,8 @@ CATALOG: dict[str, tuple] = {
     "web-crawl": ("workflow", "Crawl a website", "Discovery", "url", "items", "standard",
                   "Katana spider plus a real-browser crawl (SPA-aware): every URL and request the site uses."),
     "recon": ("workflow", "Find subdomains", "Discovery", "domain", "hosts", "quick",
-              "Subdomains from passive sources (subfinder, web archives) and a DNS brute-force, kept only if "
-              "they resolve."),
+              "Subdomains from passive sources (subfinder, web archives), kept only if they resolve (dnsx, "
+              "throttled). No DNS brute-force."),
     "recon-http": ("workflow", "Find live websites of a domain", "Discovery", "domain", "urls", "quick",
                    "Subdomain discovery, then httpx: the live HTTP(S) services of a domain, one URL each."),
     "ip-discover": ("workflow", "Find live hosts in a network", "Network", "network", "hosts", "quick",
@@ -92,7 +92,8 @@ CATALOG: dict[str, tuple] = {
     "subfinder": ("tool", "subfinder — passive subdomains", "Tools", "domain", "hosts", "quick",
                   "Subdomains of a domain from passive sources."),
     "dns-brute": ("tool", "DNS brute-force", "Tools", "domain", "hosts", "quick",
-                  "Resolves <word>.<domain> for every word in the bundled subdomain wordlist."),
+                  "Active: resolves <word>.<domain> for every word in the bundled 1,000-word list (about 3,000 "
+                  "DNS queries per domain). Not part of any built-in workflow - run it on its own when you want it."),
     "dnsx": ("tool", "dnsx — resolve hostnames", "Tools", "host", "hosts", "quick",
              "Keeps the hostnames that resolve in DNS."),
     "wayback-domains": ("tool", "Hostnames from web archives", "Tools", "domain", "hosts", "quick",
@@ -175,11 +176,12 @@ def _entry(w: WF, ext: bool) -> tuple:
 
 
 def _discover(w: WF) -> int:
-    """Domains -> verified hostnames: three discovery sources in parallel, merged, resolved by dnsx."""
+    """Domains -> verified hostnames: the passive sources in parallel, merged, resolved by dnsx. No DNS brute-force:
+    its burst of thousands of queries per domain floods the scanner's own network; dnsx only checks the names the
+    passive sources found (rate-limited)."""
     a = w.add("subfinder", S, "hosts")
     b = w.add("wayback-domains", S, "hosts")
-    c = w.add("dns-brute", S, "hosts")
-    m = w.add("merge", [SEED, a, b, c], "hosts", label="All discovered hostnames")
+    m = w.add("merge", [SEED, a, b], "hosts", label="All discovered hostnames")
     return w.add("dnsx", [m], "hosts", label="dnsx · verify hostnames")
 
 

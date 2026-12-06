@@ -5,7 +5,12 @@ Modes (pick one):
   dnsx --list names.txt                        # resolve a FILE of names
   dnsx --domain example.com --wordlist subs.txt  # BRUTE: resolve <word>.example.com for each word
 Add --wildcard (with --domain, or a base inferred from the names) to DROP wildcard-DNS false positives, and --resp to
-include the resolved A/CNAME record on each line (host [A] 1.2.3.4  /  host [CNAME] target)."""
+include the resolved A/CNAME record on each line (host [A] 1.2.3.4  /  host [CNAME] target).
+
+Throttled by default: --rate names per second (each name is an A + AAAA + CNAME lookup). dnsx itself runs 100
+threads with no limit, a burst of thousands of queries a second that floods a home or office network. The process
+timeout grows with the number of names so a throttled run is not cut short, and a run that is cut short anyway
+is reported as an error with the partial list - never as a complete answer."""
 
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ from ..core.args import add_common_args
 from ..core.envelope import debug_logger, output_result
 
 NAME = "dnsx"
+DEFAULT_RATE = 50          # names per second (x3 DNS queries: A, AAAA, CNAME)
 KIND = "urls"
 HELP = ("Resolve names, brute-force a domain (--domain --wordlist), and filter wildcards (--wildcard). "
         "A/AAAA/CNAME; --resp adds the record.")
@@ -30,9 +36,28 @@ def add_arguments(parser) -> None:
     parser.add_argument("--wildcard", action="store_true",
                         help="drop wildcard-DNS false positives (uses --domain, else infers the base from the names)")
     parser.add_argument("--resp", action="store_true", help="append the resolved A/CNAME record to each line")
-    parser.add_argument("--rate", type=int, default=0, help="max DNS queries/sec (0 = dnsx default)")
-    parser.add_argument("--timeout", type=int, default=120, help="Process timeout in seconds")
+    parser.add_argument("--rate", type=int, default=DEFAULT_RATE,
+                        help=f"names resolved per second, each an A+AAAA+CNAME lookup [{DEFAULT_RATE}]; "
+                             "0 = unthrottled (dnsx's 100-thread burst)")
+    parser.add_argument("--timeout", type=int, default=120,
+                        help="Process timeout in seconds (raised automatically to fit --rate and the name count)")
     add_common_args(parser)
+
+
+def time_for(names: int, rate: int, timeout: int) -> int:
+    """Seconds a run needs: the given timeout, raised to fit `names` at `rate` names/sec with 50% headroom
+    (retries, slow resolvers) plus a fixed 30s for start-up and wildcard calibration."""
+    if rate and rate > 0:
+        return max(timeout, int(names / rate * 1.5) + 30)
+    return timeout
+
+
+def _count_lines(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return sum(1 for ln in fh if ln.strip())
+    except OSError:
+        return 0
 
 
 def _base_domain(name: str) -> str:
@@ -67,11 +92,13 @@ def run(args) -> int:
             return 1
         cmd += ["-d", args.domain, "-w", args.wordlist]
         wd_base = args.domain
+        names = _count_lines(args.wordlist)
     elif args.listfile:                                    # resolve a FILE
         if not os.path.isfile(args.listfile):
             output_result([], args.output, f"list not found: {args.listfile}")
             return 1
         cmd += ["-l", args.listfile]
+        names = _count_lines(args.listfile)
         wd_base = args.domain or _base_domain(next((ln.strip() for ln in open(args.listfile, encoding="utf-8")
                                                     if ln.strip()), ""))
     elif args.target and args.target.strip():              # single name (original behaviour)
@@ -80,6 +107,7 @@ def run(args) -> int:
             fh.write(args.target.strip())
         cmd += ["-l", tmp_in]
         wd_base = args.domain or _base_domain(args.target)
+        names = 1
     else:
         output_result([], args.output, "Nothing to resolve (give a name, --list FILE, or --domain+--wordlist).")
         return 1
@@ -93,14 +121,15 @@ def run(args) -> int:
 
     result_file = fsutil.temp_file("dnsx_out_")
     cmd += ["-o", result_file]
-    dbg(f"Command: {process.format_command(cmd)}")
+    timeout = time_for(names, args.rate, args.timeout)
+    dbg(f"Command: {process.format_command(cmd)}  (timeout {timeout}s for {names} name(s))")
 
-    result = process.run(cmd, timeout=args.timeout)
+    result = process.run(cmd, timeout=timeout)
     if tmp_in:
         fsutil.remove(tmp_in)
 
     if not os.path.exists(result_file):
-        output_result([], args.output, process.failure(result, "dnsx", False, args.timeout)
+        output_result([], args.output, process.failure(result, "dnsx", False, timeout)
                       or "dnsx produced no output file.")
         return 1
     raw = fsutil.read_text(result_file)
@@ -108,17 +137,22 @@ def run(args) -> int:
 
     lines = _clean_lines(raw)
     dbg(f"dnsx: {len(lines)} resolved line(s)")
+    if result.timed_out:                                   # dnsx writes as it goes: what is here is only a part
+        output_result(lines, args.output, f"dnsx timed out after {timeout}s: only part of the {names} name(s) "
+                                          f"were checked ({len(lines)} resolved so far)")
+        return 1
     output_result(lines, args.output)
     return 0
 
 
 def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = False,
-          rate: int = 0, timeout: int = 120, dbg=None) -> list[str] | None:
+          rate: int = DEFAULT_RATE, timeout: int = 120, dbg=None) -> list[str] | None:
     """Resolve ``<word>.<domain>`` for each word in ``wordlist``; return the resolved lines
     (``host`` or ``host [A] 1.2.3.4`` with --resp). ``wildcard`` adds dnsx ``-wd`` filtering.
-    Returns None only when dnsx produced no output file (a hard failure) - distinct from ``[]``
-    (ran fine, nothing resolved). Emits no envelope, so callers can post-process the result
-    (e.g. fall back to an unfiltered pass when filtering removed everything)."""
+    Returns None when dnsx produced no output file or was cut short by the timeout (a hard failure; a partial
+    list would read as a complete answer) - distinct from ``[]`` (ran fine, nothing resolved). Emits no envelope,
+    so callers can post-process the result (e.g. fall back to an unfiltered pass when filtering removed
+    everything). Throttled to ``rate`` words/sec; the timeout grows to fit the wordlist."""
     cmd = ["dnsx", "-duc", "-rcode", "noerror", "-silent", "-a", "-aaaa", "-cname",
            "-d", domain, "-w", wordlist]
     if wildcard:
@@ -129,12 +163,17 @@ def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = Fa
         cmd += ["-rl", str(rate)]
     result_file = fsutil.temp_file("dnsx_out_")
     cmd += ["-o", result_file]
+    timeout = time_for(_count_lines(wordlist), rate, timeout)
     if dbg:
-        dbg(f"Command: {process.format_command(cmd)}")
+        dbg(f"Command: {process.format_command(cmd)}  (timeout {timeout}s)")
 
-    process.run(cmd, timeout=timeout)
+    result = process.run(cmd, timeout=timeout)
     if not os.path.exists(result_file):
         return None
     raw = fsutil.read_text(result_file)
     fsutil.remove(result_file)
+    if result.timed_out:
+        if dbg:
+            dbg(f"dnsx timed out after {timeout}s: partial result discarded")
+        return None
     return _clean_lines(raw)

@@ -1,5 +1,8 @@
 """dns-brute - subdomain brute-force with a bundled default wordlist (wraps dnsx).
 
+Active and loud (about 3,000 DNS queries for the bundled 1,000 words), so no built-in recon workflow runs it any
+more; call it on its own when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
+
 Convenience over `dnsx --domain <d> --wordlist <FILE>`: give just the domain and it resolves
 ``<word>.<domain>`` for every word in boxcutter's bundled subdomain wordlist (``data/subdomains.txt``),
 overridable with --wordlist. --resp appends the resolved A/CNAME record to each line.
@@ -39,7 +42,9 @@ def add_arguments(parser) -> None:
                              "unfiltered when -wd removes ALL results (the CDN case); 'on' always filters; "
                              "'off' never filters")
     parser.add_argument("--resp", action="store_true", help="append the resolved A/CNAME record to each line")
-    parser.add_argument("--rate", type=int, default=0, help="max DNS queries/sec (0 = dnsx default)")
+    parser.add_argument("--rate", type=int, default=dnsx.DEFAULT_RATE,
+                        help=f"words resolved per second, each an A+AAAA+CNAME lookup [{dnsx.DEFAULT_RATE}]; "
+                             "0 = unthrottled (dnsx's 100-thread burst)")
     parser.add_argument("--timeout", type=int, default=300, help="Process timeout in seconds")
     add_common_args(parser)
 
@@ -68,7 +73,7 @@ def run(args) -> int:
             lines, note = _brute(False), "off (fell back: -wd removed all results)"
 
     if lines is None:
-        output_result([], args.output, "dnsx produced no output file.")
+        output_result([], args.output, "dnsx failed or timed out: no complete result")
         return 1
     dbg(f"dns-brute: {len(lines)} resolved (wildcard {note})")
     output_result(lines, args.output, extra={"domain": args.domain, "wildcard": note, "count": len(lines)})
