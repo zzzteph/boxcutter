@@ -68,9 +68,10 @@ boxcutter raw nuclei -u https://example.com -t cves
 `swagger-endpoints` · `graphql-detect` `graphql-audit`.
 
 Recon never brute-forces DNS: the built-in workflows find subdomains passively (subfinder, web archives) and
-`dnsx` only checks that those names resolve, throttled to 50 names a second (`--rate`; dnsx on its own fires
-100 threads with no limit, which floods a home or office network). `dns-brute` (about 3,000 queries per
-domain) runs only when you call it.
+`dnsx` only checks that those names resolve - one job per name, about 3 queries each (A, AAAA, CNAME). Run on a
+list (`dnsx --list FILE`), dnsx is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads
+with no limit, which floods a home or office network). `dns-brute` (about 4,000 queries per domain for the bundled
+1,000 words, up to about 7,000 when it retries without wildcard filtering) runs only when you call it.
 
 Safe by default: `harvest` never follows logout/delete-looking links (add more with `--exclude REGEX`),
 `--read-only` makes it fill only search boxes and skip save/post/add-style buttons, and `-H` session headers
@@ -120,7 +121,7 @@ that any scanner picks up — and hands what it finds (hostnames, URLs, URLs wit
 POST/PUT requests) to the steps wired after it, as soon as each job finishes.
 
 - **Every box is visible.** Built-in workflows are made of single tools only — nothing hides inside a nested box —
-  so parallel branches are side by side on the graph (e.g. *Whole environment scan*: 29 steps).
+  so parallel branches are side by side on the graph (e.g. *Whole environment scan*: 28 steps).
 - **Merge** steps bring parallel steps together: one stream, duplicates dropped, no job of its own (e.g. subfinder and
   web-archive hostnames → *All discovered hostnames*). A step with several inputs merges them
   the same way.

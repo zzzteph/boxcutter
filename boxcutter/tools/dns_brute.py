@@ -1,7 +1,8 @@
 """dns-brute - subdomain brute-force with a bundled default wordlist (wraps dnsx).
 
-Active and loud (about 3,000 DNS queries for the bundled 1,000 words), so no built-in recon workflow runs it any
-more; call it on its own when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
+Active and loud (about 4,000 DNS queries for the bundled 1,000 words - A, AAAA, CNAME and a wildcard check per
+word - and up to about 7,000 when smart mode retries without wildcard filtering), so no built-in recon workflow
+runs it any more; call it on its own when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
 
 Convenience over `dnsx --domain <d> --wordlist <FILE>`: give just the domain and it resolves
 ``<word>.<domain>`` for every word in boxcutter's bundled subdomain wordlist (``data/subdomains.txt``),

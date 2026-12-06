@@ -36,6 +36,7 @@ from sqlmodel import Session
 from .models import Template
 
 SEED = -1
+ORPHAN = -2               # rows of a step that a newer version of the scan's workflow no longer has
 MAX_STAGES = 200
 
 # input -> label shown in the UI
@@ -332,6 +333,38 @@ def atomic_stage(t: Template, frm=None, input_name: str = "all", args: str = "",
             "produces": t.produces, "accepts": t.accepts, "category": t.category,
             "description": t.description,
             "from": list(frm if frm is not None else [SEED]), "input": input_name, "args": args or ""}
+
+
+_EXACT = ("template_id", "engine", "kind", "input", "args")
+_LOOSE = ("template_id", "engine", "kind")
+
+
+def _stage_identity(st: dict, keys: tuple = _EXACT) -> str:
+    """What a step IS, independent of where it sits in the plan: its template, tool, input and arguments
+    (as one string, so a plan saved by an older version with list-valued fields still compares)."""
+    return json.dumps([st.get(k) for k in keys], default=str)
+
+
+def stage_map(old: list[dict], new: list[dict]) -> dict:
+    """old stage index -> new stage index (None when the step is gone). Steps are matched by identity in order
+    of occurrence: first exactly, then - for a step whose input or arguments were edited - by template and tool
+    alone. A built-in workflow that gains or loses a step (dns-brute left recon in 0.12.1) shifts every later
+    index; rows that stored the old index must follow their step, or a re-run reconciles a finding against a
+    different step - and deletes it as 'no longer found' when that other step ran clean on the same target."""
+    out: dict = {i: None for i in range(len(old))}
+    taken: set = set()
+    for keys in (_EXACT, _LOOSE):
+        where: dict = {}
+        for j, st in enumerate(new):
+            if j not in taken:
+                where.setdefault(_stage_identity(st, keys), []).append(j)
+        for i, st in enumerate(old):
+            if out[i] is None:
+                js = where.get(_stage_identity(st, keys))
+                if js:
+                    out[i] = js.pop(0)
+                    taken.add(out[i])
+    return out
 
 
 def build_plan(session: Session, template: Template) -> list[dict]:

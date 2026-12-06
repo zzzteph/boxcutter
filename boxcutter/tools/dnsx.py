@@ -7,10 +7,12 @@ Modes (pick one):
 Add --wildcard (with --domain, or a base inferred from the names) to DROP wildcard-DNS false positives, and --resp to
 include the resolved A/CNAME record on each line (host [A] 1.2.3.4  /  host [CNAME] target).
 
-Throttled by default: --rate names per second (each name is an A + AAAA + CNAME lookup). dnsx itself runs 100
-threads with no limit, a burst of thousands of queries a second that floods a home or office network. The process
-timeout grows with the number of names so a throttled run is not cut short, and a run that is cut short anyway
-is reported as an error with the partial list - never as a complete answer."""
+Throttled by default: --rate names per second (each name costs about 3 queries - A, AAAA, CNAME - plus one more
+with --wildcard, and dnsx retries a name that gets no answer). dnsx itself runs 100 threads with no limit, a burst
+of thousands of queries a second that floods a home or office network. The process timeout grows with the number
+of names so a throttled run is not cut short. A run that is cut short anyway, or that exits with an error, is
+reported as an error (exit 1) - never as a complete answer. Its data holds the names confirmed before it stopped;
+with --wildcard that is nothing, because dnsx reports wildcard-filtered names only at the very end."""
 
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from ..core.args import add_common_args
 from ..core.envelope import debug_logger, output_result
 
 NAME = "dnsx"
-DEFAULT_RATE = 50          # names per second (x3 DNS queries: A, AAAA, CNAME)
+DEFAULT_RATE = 50          # names per second (about 3 DNS queries each: A, AAAA, CNAME; 4 with -wd)
 KIND = "urls"
 HELP = ("Resolve names, brute-force a domain (--domain --wordlist), and filter wildcards (--wildcard). "
         "A/AAAA/CNAME; --resp adds the record.")
@@ -81,6 +83,25 @@ def _clean_lines(raw: str) -> list[str]:
     return out
 
 
+def _printed_lines(stdout: str) -> list[str]:
+    """Names dnsx printed before it stopped. dnsx prints each result to stdout as it goes (unbuffered), while the
+    -o file sits in a write buffer that is lost when the process is killed - so after a kill or a crash stdout is
+    the only record. A last line without its newline may be cut in half, so it is dropped."""
+    text = stdout or ""
+    if not text.endswith("\n"):
+        text = text[: text.rfind("\n") + 1]
+    return _clean_lines(text)
+
+
+def _failed(result, timeout: int) -> str | None:
+    """Why a dnsx run cannot be trusted as a complete answer, or None when it finished cleanly."""
+    if result.timed_out:
+        return f"dnsx timed out after {timeout}s"
+    if result.returncode not in (0, None):
+        return process.failure(result, "dnsx", False, timeout) or f"dnsx failed (exit {result.returncode})"
+    return None
+
+
 def run(args) -> int:
     dbg = debug_logger(args.debug)
     cmd = ["dnsx", "-duc", "-rcode", "noerror", "-silent", "-a", "-aaaa", "-cname"]
@@ -127,20 +148,20 @@ def run(args) -> int:
     result = process.run(cmd, timeout=timeout)
     if tmp_in:
         fsutil.remove(tmp_in)
-
-    if not os.path.exists(result_file):
-        output_result([], args.output, process.failure(result, "dnsx", False, timeout)
-                      or "dnsx produced no output file.")
-        return 1
     raw = fsutil.read_text(result_file)
     fsutil.remove(result_file)
 
+    why = _failed(result, timeout)
+    if why:                                                # cut short or crashed: only a part was checked
+        lines = _printed_lines(result.stdout)
+        note = (" (wildcard filtering reports only at the end, so none are listed)"
+                if args.wildcard and wd_base and not lines else "")
+        dbg(f"{why}; {len(lines)} name(s) confirmed before it stopped")
+        output_result(lines, args.output, f"{why}: not all of the {names} name(s) were checked; "
+                                          f"{len(lines)} resolved before it stopped{note}")
+        return 1
     lines = _clean_lines(raw)
     dbg(f"dnsx: {len(lines)} resolved line(s)")
-    if result.timed_out:                                   # dnsx writes as it goes: what is here is only a part
-        output_result(lines, args.output, f"dnsx timed out after {timeout}s: only part of the {names} name(s) "
-                                          f"were checked ({len(lines)} resolved so far)")
-        return 1
     output_result(lines, args.output)
     return 0
 
@@ -149,7 +170,7 @@ def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = Fa
           rate: int = DEFAULT_RATE, timeout: int = 120, dbg=None) -> list[str] | None:
     """Resolve ``<word>.<domain>`` for each word in ``wordlist``; return the resolved lines
     (``host`` or ``host [A] 1.2.3.4`` with --resp). ``wildcard`` adds dnsx ``-wd`` filtering.
-    Returns None when dnsx produced no output file or was cut short by the timeout (a hard failure; a partial
+    Returns None when dnsx exited with an error or was cut short by the timeout (a hard failure; a partial
     list would read as a complete answer) - distinct from ``[]`` (ran fine, nothing resolved). Emits no envelope,
     so callers can post-process the result (e.g. fall back to an unfiltered pass when filtering removed
     everything). Throttled to ``rate`` words/sec; the timeout grows to fit the wordlist."""
@@ -168,12 +189,11 @@ def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = Fa
         dbg(f"Command: {process.format_command(cmd)}  (timeout {timeout}s)")
 
     result = process.run(cmd, timeout=timeout)
-    if not os.path.exists(result_file):
-        return None
     raw = fsutil.read_text(result_file)
     fsutil.remove(result_file)
-    if result.timed_out:
+    why = _failed(result, timeout)
+    if why:
         if dbg:
-            dbg(f"dnsx timed out after {timeout}s: partial result discarded")
+            dbg(f"{why}: partial result discarded")
         return None
     return _clean_lines(raw)

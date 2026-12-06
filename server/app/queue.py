@@ -21,8 +21,8 @@ from sqlmodel import Session, select
 from .activity import log_activity
 from .cron import CronError, next_runs
 from .config import settings
-from .models import Job, Runner, Scan, Scheduler, Target, Template
-from .pipeline import SEED, PlanError, build_plan, children, select_targets
+from .models import Finding, Job, Runner, Scan, ScanItem, Scheduler, Target, Template
+from .pipeline import ORPHAN, SEED, PlanError, build_plan, children, select_targets, stage_map
 from .window import is_open, parse as parse_window
 
 _INFLIGHT = ("claimed", "running")
@@ -166,15 +166,41 @@ def promote_items(session: Session, scan: Scan, stage: int, items: list) -> int:
 
 
 # ---- run lifecycle ------------------------------------------------------------------------------------------
+_PARK = 1_000_000          # temporary offset while stage indexes are rewritten (keeps old and new apart)
+
+
+def remap_stages(session: Session, scan_id: int, old: list[dict], new: list[dict]) -> None:
+    """The scan's workflow changed since its last run (an upgrade edited a built-in, or the user edited theirs):
+    move every stored stage index - findings, assets, fan-out targets, jobs - to where its step now sits. Rows of
+    a step that no longer exists go to ORPHAN: kept (findings stay listed and become 'unconfirmed', assets stay
+    in the inventory) but never matched to another step."""
+    m = stage_map(old, new)
+    moves = {i: j for i, j in m.items() if i != j}
+    if not moves:
+        return
+    for model in (Finding, ScanItem, Target, Job):
+        for i, j in moves.items():
+            session.execute(update(model).where(model.scan_id == scan_id, model.stage == i)
+                            .values(stage=ORPHAN if j is None else _PARK + j))
+        session.execute(update(model).where(model.scan_id == scan_id, model.stage >= _PARK)
+                        .values(stage=model.stage - _PARK))
+    session.flush()
+
+
 def start_run(session: Session, scan: Scan) -> int:
     """Start a (new) run of a scan: snapshot the current plan of its template, bump run_no, cancel anything
     left over from the previous run, and enqueue the entry stages. Returns the jobs enqueued."""
     tmpl = session.get(Template, scan.template_id) if scan.template_id else None
     if tmpl is not None:
         try:
-            scan.plan_json = json.dumps(build_plan(session, tmpl))
+            plan = build_plan(session, tmpl)
         except PlanError:
-            pass                                 # keep the last good plan if the template is now broken
+            plan = None                          # keep the last good plan if the template is now broken
+        if plan is not None:
+            old = load_plan(scan)
+            if old and old != plan:
+                remap_stages(session, scan.id, old, plan)
+            scan.plan_json = json.dumps(plan)
         scan.template_name = tmpl.title or tmpl.name
     if not load_plan(scan):
         raise PlanError("this scan has nothing to run (its template was deleted)")
