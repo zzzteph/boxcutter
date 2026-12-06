@@ -216,7 +216,17 @@ def start_run(session: Session, scan: Scan) -> int:
         n = enqueue_entry_stages(session, scan)
         if n == 0:
             maybe_finish_scan(session, scan.id)
+        cancel_if_stopped(session, scan.id)
     return n
+
+
+def cancel_if_stopped(session: Session, scan_id: int) -> None:
+    """Stop does not wait for the plan lock (a big run's enqueue can hold it for a minute): whoever queued jobs
+    under the lock calls this afterwards, so jobs queued after a Stop are cancelled like the ones before it."""
+    stopped = select(Scan.id).where(Scan.id == scan_id, Scan.status == "stopped").exists()
+    session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]),
+                                      stopped).values(status="cancelled"))
+    session.commit()
 
 
 def _new_run(session: Session, scan: Scan) -> None:

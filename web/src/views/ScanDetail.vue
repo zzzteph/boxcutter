@@ -161,14 +161,24 @@ async function loadTargets() {
   const r = await api.get(u); targets.value = r.items; tTotal.value = r.total
 }
 function tPage(d) { tOffset.value = Math.max(0, tOffset.value + d * TLIMIT); loadTargets() }
+// a stopped scan stays stopped: added targets wait for "Run again"
+function addedMsg(added, jobs) {
+  if (!added) return 'No new targets (all of them are on the scan already).'
+  if (jobs) return `Added ${added} new target(s) — they are being scanned now.`
+  return `Added ${added} new target(s).` + (scan.value && scan.value.status === 'stopped'
+    ? ' The scan is stopped: use Run again to scan them.' : '')
+}
 async function addTargets() {
   const lines = addText.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   if (!lines.length) return
   adding.value = true
   try {
-    let added = 0
-    for (let i = 0; i < lines.length; i += 20000) added += (await api.post(`/scans/${id}/targets`, { targets: lines.slice(i, i + 20000) })).added
-    addText.value = ''; alert(`Added ${added} new target(s) — they are being scanned now.`)
+    let added = 0, jobs = 0
+    for (let i = 0; i < lines.length; i += 20000) {
+      const r = await api.post(`/scans/${id}/targets`, { targets: lines.slice(i, i + 20000) })
+      added += r.added; jobs += r.jobs
+    }
+    addText.value = ''; alert(addedMsg(added, jobs))
     await Promise.all([loadTargets(), refresh()]); ensureLive()
   } catch (e) { alert(e.message) } finally { adding.value = false }
 }
@@ -178,7 +188,7 @@ async function uploadTargets(ev) {
   try {
     const fd = new FormData(); fd.append('file', f)
     const r = await api.postForm(`/scans/${id}/targets/upload`, fd)
-    alert(`Added ${r.added} new target(s).`); await Promise.all([loadTargets(), refresh()]); ensureLive()
+    alert(addedMsg(r.added, r.jobs)); await Promise.all([loadTargets(), refresh()]); ensureLive()
   } catch (e) { alert(e.message) } finally { adding.value = false; ev.target.value = '' }
 }
 async function removeTarget(t) {
@@ -546,7 +556,7 @@ onUnmounted(stopLive)
 
     <template v-if="tab === 'targets'">
       <div class="row toolbar" style="align-items:flex-start">
-        <textarea v-model="addText" rows="2" placeholder="Add targets, one per line — they start scanning right away" style="flex:1;min-width:240px"></textarea>
+        <textarea v-model="addText" rows="2" placeholder="Add targets, one per line — they start scanning right away (a stopped scan waits for Run again)" style="flex:1;min-width:240px"></textarea>
         <div style="display:flex;flex-direction:column;gap:6px">
           <button class="sm" :disabled="adding || !addText.trim()" @click="addTargets">+ Add</button>
           <label class="btn ghost sm" style="margin:0">⬆ File<input type="file" accept=".txt,text/plain" style="display:none" @change="uploadTargets" /></label>

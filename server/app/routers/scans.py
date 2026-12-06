@@ -19,8 +19,8 @@ from ..models import Activity, Finding, Job, JobEvent, Scan, ScanItem, Scheduler
 from ..pipeline import INPUTS, SEED, PlanError
 from ..cron import CronError, describe as describe_cron, validate as validate_cron
 from ..window import WindowError, info as window_info, normalize as normalize_window
-from ..queue import (enqueue_entry_stages, fire_scheduler, load_plan, maybe_finish_scan, next_run, on_scan_done,
-                     plan_lock, start_run)
+from ..queue import (cancel_if_stopped, enqueue_entry_stages, fire_scheduler, load_plan, maybe_finish_scan,
+                     next_run, on_scan_done, plan_lock, start_run)
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -334,7 +334,7 @@ def delete_scan(scan_id: int, session: Session = Depends(get_session)):
     scan = _scan_or_404(session, scan_id)
     name = scan.name
     session.commit()
-    with plan_lock(scan_id):                   # like stop(): an add-targets in flight must not set it running again
+    with plan_lock(scan_id):                   # an enqueue in flight finishes first: no jobs inserted while deleting
         session.commit()
         session.refresh(scan)
         scan.status = "stopped"                # stop claims + let agents drop in-flight jobs during the delete
@@ -394,18 +394,14 @@ def resume(scan_id: int, session: Session = Depends(get_session)):
 @router.post("/{scan_id}/stop")
 def stop(scan_id: int, session: Session = Depends(get_session)):
     scan = _scan_or_404(session, scan_id)
-    # Under the plan lock: an add-targets or retry-failed that is queuing jobs right now finishes first and its jobs
-    # are cancelled here - landing between its jobs and its "running again", this Stop would be undone.
+    # No plan lock: Stop must take effect at once, not wait out a big run's enqueue. Whoever is queuing jobs under
+    # the lock right now cancels them afterwards (queue.cancel_if_stopped) and never sets a stopped scan running.
+    scan.status = "stopped"
+    scan.finished_at = datetime.now(timezone.utc)
+    session.add(scan)
+    session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
+                    .values(status="cancelled"))
     session.commit()
-    with plan_lock(scan_id):
-        session.commit()
-        session.refresh(scan)
-        scan.status = "stopped"
-        scan.finished_at = datetime.now(timezone.utc)
-        session.add(scan)
-        session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
-                        .values(status="cancelled"))
-        session.commit()
     log_activity(session, "scan_stopped", f"Scan '{scan.name}' stopped", scan_id=scan_id, severity="warn")
     return {"ok": True, "status": scan.status}
 
@@ -434,14 +430,18 @@ def retry_failed(scan_id: int, session: Session = Depends(get_session)):
     with plan_lock(scan_id):
         session.commit()
         session.refresh(scan)
+        seen = (Scan.status == scan.status,      # as read here: a Stop pressed after this writes a new finished_at
+                Scan.finished_at.is_(None) if scan.finished_at is None else Scan.finished_at == scan.finished_at)
         n = session.execute(update(Job).where(Job.scan_id == scan_id, Job.run_no == scan.run_no,
                                               Job.status == "failed")
                             .values(status="pending", attempts=0, runner_id=None, error=None,
                                     finished_at=None)).rowcount
         if n:
-            session.execute(update(Scan).where(Scan.id == scan_id, Scan.status.in_(("done", "stopped")))
+            session.execute(update(Scan).where(Scan.id == scan_id, Scan.status.in_(("done", "stopped")), *seen)
                             .values(status="running", finished_at=None))
         session.commit()
+        if n:
+            cancel_if_stopped(session, scan_id)
         session.refresh(scan)
     if n:
         log_activity(session, "jobs_retried", f"Scan '{scan.name}': {n} failed job(s) queued again", scan_id=scan_id)
@@ -480,7 +480,6 @@ def list_targets(scan_id: int, q: str | None = None, stage: int = SEED, limit: i
 
 
 def _add(session: Session, scan: Scan, lines) -> dict:
-    before = scan.status                         # as the user saw it when adding (the upload can take a while)
     added = ingest_targets(session, scan.id, lines, seen=_existing_keys(session, scan.id))
     jobs = 0
     if added:
@@ -491,15 +490,16 @@ def _add(session: Session, scan: Scan, lines) -> dict:
         with plan_lock(scan.id):
             session.commit()
             session.refresh(scan)
-            # Stopped while these targets were being read in: the Stop wins - the targets stay on the scan for its
-            # next run, but nothing is queued (adding to a scan that was already stopped does resume it)
-            if not (scan.status == "stopped" and before != "stopped"):
+            # A stopped scan stays stopped: the targets join it for its next run ("Run again"), nothing is queued.
+            # Stop is the brake - an add that was still uploading when it was pressed, or the next batch of a big
+            # paste, must not release it.
+            if scan.status != "stopped":
                 jobs = enqueue_entry_stages(session, scan)
-            if jobs:                             # stop() takes the lock too: nothing changes the status meanwhile
-                session.execute(update(Scan).where(Scan.id == scan.id,
-                                                   Scan.status.in_(("done", "stopped", "queued")))
+            if jobs:                             # a finished scan runs again for them - unless stopped meanwhile
+                session.execute(update(Scan).where(Scan.id == scan.id, Scan.status.in_(("done", "queued")))
                                 .values(status="running", finished_at=None))
                 session.commit()
+                cancel_if_stopped(session, scan.id)
             session.refresh(scan)
         log_activity(session, "targets_added", f"Added {added} target(s) to '{scan.name}' ({jobs} jobs)",
                      scan_id=scan.id)

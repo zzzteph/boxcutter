@@ -63,8 +63,8 @@ def add_arguments(parser) -> None:
                         help=f"names checked per second, 1-2 DNS queries each [{DEFAULT_RATE}]; "
                              "0 = unthrottled (dnsx's 100-thread burst)")
     parser.add_argument("--timeout", type=int, default=120,
-                        help="Time limit for the whole run in seconds (raised automatically to fit --rate and the "
-                             "name count; names the time ran out for are reported as unchecked)")
+                        help="Time limit for the whole run in seconds (raised automatically so every name can be "
+                             "asked twice at --rate; names the time ran out for are reported as unchecked)")
     add_common_args(parser)
 
 
@@ -258,9 +258,11 @@ def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, ra
     zone. Wildcard filtering (dnsx -wd) then runs only on the names that resolve, so a refused or failed name is
     reported as unchecked instead of vanishing in it.
 
-    All passes share one time limit, `timeout` raised to fit the names (twice over with `wildcard_base`, for the
-    filtering pass): callers size their own limit from it, so the run must not outlast it."""
-    budget = time_for(len(names) * (2 if wildcard_base else 1), rate, timeout)
+    All passes share one time limit, `timeout` raised to fit every name twice - the re-ask can cover nearly all of
+    them, when most names are aliases into a zone whose servers fail - and three times with `wildcard_base`, for the
+    filtering pass. It is only a cap (a normal run is one pass), and callers size their own limit from it, so the
+    run must not outlast it."""
+    budget = time_for(len(names) * (3 if wildcard_base else 2), rate, timeout)
     end = time.monotonic() + budget
 
     def left() -> int:
