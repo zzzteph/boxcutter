@@ -204,12 +204,18 @@ def remap_stages(session: Session, scan_id: int, old: list[dict], new: list[dict
 
 def start_run(session: Session, scan: Scan) -> int:
     """Start a (new) run of a scan: snapshot the current plan of its template, bump run_no, cancel anything
-    left over from the previous run, and enqueue the entry stages. Returns the jobs enqueued."""
+    left over from the previous run, and enqueue the entry stages. Returns the jobs enqueued.
+
+    All of it under the scan's plan lock, which maybe_finish_scan takes too: between the new run number and its
+    first jobs the run looks drained, and a finish check landing there would mark the new run done with every
+    job still pending (nothing claims jobs of a scan that is not running). The commit first means no write
+    transaction is held while waiting for the lock."""
+    session.commit()
     with plan_lock(scan.id):
         _new_run(session, scan)
-    n = enqueue_entry_stages(session, scan)
-    if n == 0:
-        maybe_finish_scan(session, scan.id)
+        n = enqueue_entry_stages(session, scan)
+        if n == 0:
+            maybe_finish_scan(session, scan.id)
     return n
 
 
@@ -247,29 +253,44 @@ def _new_run(session: Session, scan: Scan) -> None:
     session.commit()
 
 
-def maybe_finish_scan(session: Session, scan_id: int) -> bool:
-    """A running scan with nothing unfinished in its current run is done. Returns True when it just finished."""
-    scan = session.get(Scan, scan_id)
-    if not scan or scan.status != "running":
-        return False
-    left = session.exec(select(Job.id).where(Job.scan_id == scan_id, Job.run_no == scan.run_no,
-                                             Job.status.in_(_UNFINISHED)).limit(1)).first()
-    if left is not None:
-        return False
-    res = session.execute(update(Scan).where(Scan.id == scan_id, Scan.status == "running")
-                          .values(status="done", finished_at=datetime.now(timezone.utc)))
-    session.commit()
-    return res.rowcount == 1
+def maybe_finish_scan(session: Session, scan_id: int) -> int:
+    """A running scan with nothing unfinished in its current run is done. Returns the run number when it just
+    finished (pass it to on_scan_done), else 0.
+
+    Under the plan lock (a run being started is never seen half-made, see start_run), and as one statement: the
+    check and the update cannot be split by a new run or a newly queued job."""
+    session.commit()                             # no write transaction held while waiting; a fresh snapshot after
+    with plan_lock(scan_id):
+        session.commit()
+        run_no = session.exec(select(Scan.run_no).where(Scan.id == scan_id, Scan.status == "running")).first()
+        if run_no is None:
+            return 0
+        busy = select(Job.id).where(Job.scan_id == scan_id, Job.run_no == run_no, Job.status.in_(_UNFINISHED))
+        res = session.execute(update(Scan).where(Scan.id == scan_id, Scan.status == "running",
+                                                 Scan.run_no == run_no, ~busy.exists())
+                              .values(status="done", finished_at=datetime.now(timezone.utc)))
+        session.commit()
+        return run_no if res.rowcount == 1 else 0
 
 
-def on_scan_done(session: Session, scan: Scan) -> None:
-    """Reconcile finding states for the finished run, log it and notify (once per run)."""
+def on_scan_done(session: Session, scan: Scan, run_no: int) -> None:
+    """Reconcile finding states for run `run_no` (as maybe_finish_scan returned it), log it and notify, once per
+    run. Skipped when a new run has started since: reconciling then would judge the new run's findings by a run
+    that has barely begun (and announce it as done); the new run reconciles when it finishes."""
     from .diff import reconcile_run
     from .notify import notify_scan_done
-    stats = reconcile_run(session, scan.id, scan.run_no, scan.last_run_at)
-    scan.removed_last_run = stats["removed"]
-    session.add(scan)
+    if not run_no:
+        return
     session.commit()
+    with plan_lock(scan.id):
+        session.commit()
+        session.refresh(scan)
+        if scan.status != "done" or scan.run_no != run_no:
+            return
+        stats = reconcile_run(session, scan.id, scan.run_no, scan.last_run_at)
+        scan.removed_last_run = stats["removed"]
+        session.add(scan)
+        session.commit()
     msg = f"Scan '{scan.name}' run #{scan.run_no} done — {stats['new']} new, {stats['open']} still open"
     if stats["removed"]:
         msg += f", {stats['removed']} no longer found (removed)"
@@ -366,14 +387,21 @@ def verify_jobs(session: Session) -> dict:
         if kind is None:
             continue
         retry = kind != "timeout" and job.attempts < settings.job_max_attempts
-        job.status = "pending" if retry else "failed"
-        job.error = reason + (" — queued again" if retry else
-                              ("" if kind == "timeout" else f" — failed after {job.attempts} attempts"))
-        job.runner_id = None if retry else job.runner_id
+        vals = {"status": "pending" if retry else "failed",
+                "error": reason + (" — queued again" if retry else
+                                   ("" if kind == "timeout" else f" — failed after {job.attempts} attempts"))}
+        if retry:
+            vals["runner_id"] = None
+        else:
+            vals["finished_at"] = now
+        # only if it is still the job we looked at: a new run may have cancelled it, or its result arrived
+        same_runner = Job.runner_id.is_(None) if job.runner_id is None else Job.runner_id == job.runner_id
+        res = session.execute(update(Job).where(Job.id == job.id, Job.status == job.status, same_runner)
+                              .values(**vals))
+        if res.rowcount != 1:
+            continue
         if not retry:
-            job.finished_at = now
             counts["failed"] += 1
-        session.add(job)
         counts[kind] += 1
         scans.add(job.scan_id)
     if scans:
@@ -385,8 +413,8 @@ def verify_jobs(session: Session) -> dict:
                      + (f" — {counts['failed']} marked failed, the rest queued again" if counts["failed"]
                         else " — queued again"), severity="warn")
         for sid in scans:
-            if maybe_finish_scan(session, sid):
-                on_scan_done(session, session.get(Scan, sid))
+            if rn := maybe_finish_scan(session, sid):
+                on_scan_done(session, session.get(Scan, sid), rn)
     return counts
 
 
@@ -400,8 +428,8 @@ def reconcile_drained_scans(session: Session) -> int:
     """Safety net: finish any running scan whose jobs have all finished (e.g. the final result post crashed)."""
     n = 0
     for sid in list(session.exec(select(Scan.id).where(Scan.status == "running")).all()):
-        if maybe_finish_scan(session, sid):
-            on_scan_done(session, session.get(Scan, sid))
+        if rn := maybe_finish_scan(session, sid):
+            on_scan_done(session, session.get(Scan, sid), rn)
             n += 1
     return n
 

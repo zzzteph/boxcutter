@@ -276,9 +276,11 @@ def _run_step_body(step: dict, variables: dict, args, dbg) -> None:
 
 
 def _run_alive(step: dict, variables: dict, args, dbg) -> None:
-    """Keep the hosts that resolve (dnsx line starts with the host name). A host dnsx could not check (the
-    resolver refused, failed or never answered, or dnsx itself failed) is kept too: unknown is not 'does not
-    resolve', and dropping it would silently shrink the scan during a DNS outage."""
+    """Keep the hosts that resolve (as given: dnsx answers with the cleaned name - lowercase, no trailing dot or
+    port - so that is what its lines are compared with). A host dnsx could not check (the resolver refused,
+    failed or never answered, or dnsx itself failed) is kept too: unknown is not 'does not resolve', and dropping
+    it would silently shrink the scan during a DNS outage."""
+    from ..tools.dnsx import hostname
     dnsx = BY_NAME.get("dnsx")
     keep: list[str] = []
     for host in _resolve_list(step["alive"], variables):
@@ -286,9 +288,13 @@ def _run_alive(step: dict, variables: dict, args, dbg) -> None:
         if not dnsx:
             keep.append(host)
             continue
+        name = hostname(str(host))
+        if not name:
+            dbg(f"  {host!r} is not a hostname; dropped")
+            continue
         env = call_env(dnsx, [host], args)
         lines = env.get("data") if isinstance(env.get("data"), list) else []
-        if any(isinstance(line, str) and line.startswith(host) for line in lines):
+        if any(isinstance(line, str) and line.split() and hostname(line.split()[0]) == name for line in lines):
             keep.append(host)
         elif env.get("error"):
             dbg(f"  dnsx could not check {host} ({str(env['error'])[:160]}); kept")

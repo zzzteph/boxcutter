@@ -110,9 +110,8 @@ def job_event(job_id: int, body: EventIn, runner: Runner = Depends(current_runne
     job = session.get(Job, job_id)
     if _stale(job, runner, body.token):
         raise HTTPException(404)
-    if job.status == "claimed":
-        job.status = "running"
-        session.add(job)
+    if job.status == "claimed":                # only from 'claimed': never revive a job a new run cancelled
+        session.execute(update(Job).where(Job.id == job.id, Job.status == "claimed").values(status="running"))
     line = body.line or ""
     if line.startswith("[[bc:step "):          # engine box markers (only meaningful to the old canvas)
         session.commit()

@@ -68,14 +68,14 @@ boxcutter raw nuclei -u https://example.com -t cves
 `swagger-endpoints` · `graphql-detect` `graphql-audit`.
 
 Recon never brute-forces DNS: the built-in workflows find subdomains passively (subfinder, web archives) and
-`dnsx` only checks that those names resolve - one job per name, 3 queries for a name that resolves (A, AAAA,
-CNAME) and 6 for one that does not (dnsx asks again when an answer is empty). Run on a list (`dnsx --list FILE`),
-dnsx is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads with no limit, which floods a
-home or office network). `dns-brute` (about 8,000 queries per domain for the bundled 1,000 words, up to about
-14,000 when it retries without wildcard filtering) runs only when you call it.
+`dnsx` only checks that those names exist - one job per name, one CNAME query each (two when the answer is empty;
+an alias whose target is gone still counts, so takeover checks see it). Run on a list (`dnsx --list FILE`), dnsx
+is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads with no limit, which floods a home
+or office network). `dns-brute` (about 2,000 queries for the bundled 1,000 words on a normal domain, about 4,000
+on a wildcard domain) runs only when you call it.
 
 Only a real "no such name" (NXDOMAIN) counts as "does not resolve". A name the resolver did not answer usably
-(SERVFAIL, REFUSED, no reply) is *unchecked*: dnsx then exits 1, `data` holds the names that did resolve and the
+(SERVFAIL, REFUSED, no reply - also when asked again for A) is *unchecked*: dnsx then exits 1, `data` holds the names that did resolve and the
 envelope's `unchecked` lists the rest, so a refusing or overloaded resolver can never turn into "nothing resolves".
 The yaml `alive` step keeps hosts dnsx could not check. Blank, comment and malformed lines in a list or wordlist
 are skipped, not counted as failures. `--resp` is kept for old command lines and has no effect.

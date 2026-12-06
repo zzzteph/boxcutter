@@ -1,23 +1,23 @@
-"""dnsx - resolve names (A/AAAA/CNAME), brute-force a domain, and filter wildcard DNS. Port of app:dnsx, extended.
+"""dnsx - check which names exist in DNS, brute-force a domain, and filter wildcard DNS. Port of app:dnsx, extended.
 
 Modes (pick one):
-  dnsx sub.example.com                         # resolve ONE name (original behaviour)
-  dnsx --list names.txt                        # resolve a FILE of names
-  dnsx --domain example.com --wordlist subs.txt  # BRUTE: resolve <word>.example.com for each word
-Add --wildcard (with --domain, or a base inferred from the names) to DROP wildcard-DNS false positives.
+  dnsx sub.example.com                         # check ONE name (original behaviour)
+  dnsx --list names.txt                        # check a FILE of names
+  dnsx --domain example.com --wordlist subs.txt  # BRUTE: check <word>.example.com for each word (--domain a,b: both)
+Add --wildcard (with one --domain, or a base inferred from the names) to DROP wildcard-DNS false positives.
 
-Throttled by default: --rate names per second. A name that resolves costs 3 queries (A, AAAA, CNAME); one that
-does not costs 6, because dnsx asks again when an answer is empty; --wildcard adds more. dnsx itself runs 100
-threads with no limit, a burst of thousands of queries a second that floods a home or office network. The process
-timeout grows with the number of names so a throttled run is not cut short.
+Light on the network: one CNAME query per name decides (see resolve()), so a name costs 1-2 queries (dnsx asks
+again when an answer is empty) - about 2,000 for a 1,000-word brute-force of a normal domain. Throttled by
+default: --rate names per second; dnsx itself runs 100 threads with no limit, a burst that floods a home or
+office network. The process timeout grows with the number of names so a throttled run is not cut short.
 
-Every name is accounted for: dnsx reports each one's DNS response code. NOERROR resolves, NXDOMAIN does not, and a
-name the resolver refused, failed (SERVFAIL) or never answered was NOT checked - a run with such names is an error
-(exit 1) whose data holds the names that did resolve and whose ``unchecked`` lists the others, never a quiet "does
-not resolve". So is a run that was cut short or crashed. Input lines that cannot be a hostname (blank, comments,
-empty labels, labels over 63 characters) are skipped - they cannot resolve. With --wildcard dnsx reports only the
-names that survive filtering, so there only names it got no reply for at all are caught (by its own count), and a
-run cut short lists nothing."""
+Every name is accounted for: NOERROR means it exists, NXDOMAIN that it does not, and a name the resolver refused,
+failed (SERVFAIL) or never answered - also when asked a second time - was NOT checked: a run with such names is
+an error (exit 1) whose data holds the names that did resolve and whose ``unchecked`` lists the others, never a
+quiet "does not resolve". So is a run that was cut short or crashed. Input lines that cannot be a hostname
+(blank, comments, empty labels, labels over 63 characters) are skipped - they cannot resolve; Unicode names are
+asked in their xn-- form. --wildcard filters only the names that resolve, and keeps only names with an address
+(dnsx -wd drops an alias whose target is gone)."""
 
 from __future__ import annotations
 
@@ -30,12 +30,13 @@ from ..core.args import add_common_args
 from ..core.envelope import debug_logger, output_result
 
 NAME = "dnsx"
-DEFAULT_RATE = 50          # names per second (3 DNS queries each - A, AAAA, CNAME - or 6 for a name that does not resolve)
+DEFAULT_RATE = 50          # names per second (1-2 DNS queries each)
 KIND = "urls"
-HELP = ("Resolve names, brute-force a domain (--domain --wordlist), and filter wildcards (--wildcard). "
+HELP = ("Check which names exist in DNS, brute-force a domain (--domain --wordlist), filter wildcards (--wildcard). "
         "Names the resolver did not answer are reported as unchecked, not as 'does not resolve'.")
 # every answer gets a line with its response code; anything else (or no line at all) means the name was not checked
 _RCODES = "noerror,nxdomain,servfail,refused,formerr,notimp"
+_SAMPLE = 5                # names asked again first when most failed, to tell a dead resolver from a broken zone
 
 
 def add_arguments(parser) -> None:
@@ -49,7 +50,7 @@ def add_arguments(parser) -> None:
                         help="kept for compatibility; has no effect (dnsx prints no records in the response-code "
                              "mode used to account for every name)")
     parser.add_argument("--rate", type=int, default=DEFAULT_RATE,
-                        help=f"names resolved per second, each an A+AAAA+CNAME lookup [{DEFAULT_RATE}]; "
+                        help=f"names checked per second, 1-2 DNS queries each [{DEFAULT_RATE}]; "
                              "0 = unthrottled (dnsx's 100-thread burst)")
     parser.add_argument("--timeout", type=int, default=120,
                         help="Process timeout in seconds (raised automatically to fit --rate and the name count)")
@@ -70,14 +71,15 @@ def _base_domain(name: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else name
 
 
-_LABEL = re.compile(r"^(?:\*|[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)$")
+_LABEL = re.compile(r"\*|[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")      # used with fullmatch: no stray newline
 _PORT = re.compile(r":\d+$")
 
 
 def hostname(value: str) -> str:
     """A line as the hostname dnsx should ask about ('' when it cannot be one): URLs give their host, a :port and
-    surrounding dots go, and every label must be a valid DNS label - dnsx counts a blank line or an empty label as
-    'failed to resolve' without sending a query, which would read as a resolver problem."""
+    surrounding dots go, a Unicode name becomes its xn-- form, and every label must be a valid DNS label - dnsx
+    counts a blank line or an empty label as 'failed to resolve' without sending a query, which would read as a
+    resolver problem."""
     s = (value or "").strip()
     if not s or s.startswith("#"):
         return ""
@@ -86,10 +88,23 @@ def hostname(value: str) -> str:
             s = urlsplit(s).hostname or ""
         except ValueError:
             return ""
-    s = _PORT.sub("", s).lower().strip(".")
-    if not s or len(s) > 253 or not all(_LABEL.match(lb) for lb in s.split(".")):
+    s = _PORT.sub("", s).strip(".")
+    if s and not s.isascii():
+        try:
+            s = s.encode("idna").decode("ascii")
+        except UnicodeError:
+            return ""
+    s = s.lower()
+    if not s or len(s) > 253 or not all(_LABEL.fullmatch(lb) for lb in s.split(".")):
         return ""
     return s
+
+
+def domain_name(value: str) -> str:
+    """A base domain to put words under (brute mode, wildcard filtering): a valid hostname without wildcards,
+    else '' - never an empty suffix, which would send the bare words to the resolver."""
+    d = hostname(value)
+    return d if d and "*" not in d.split(".") else ""
 
 
 def _names_from(lines, suffix: str = "") -> list[str]:
@@ -157,21 +172,13 @@ def _failed(result, timeout: int) -> str | None:
     return None
 
 
-def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, rate: int = DEFAULT_RATE,
-            timeout: int = 120, dbg=None) -> dict:
-    """Run dnsx over `names` (already cleaned by hostname()). Returns
-    {"resolved": [...], "unchecked": [...], "lost": n, "why": str|None, "detail": str}: `why` is set when the run
-    was cut short (then `resolved` is what it confirmed before that); `unchecked` names got no usable answer;
-    `lost` counts names dnsx never got a reply for in wildcard mode, where they cannot be named."""
+def _run_dnsx(names: list[str], flags: list[str], rate: int, timeout: int, dbg) -> tuple:
+    """One dnsx pass over `names`: (process result, what it printed, why it was cut short or None)."""
     listf = fsutil.temp_file("dnsx_in_")
     with open(listf, "w", encoding="utf-8") as fh:
         fh.write("\n".join(names) + "\n")
     out = fsutil.temp_file("dnsx_out_")
-    cmd = ["dnsx", "-duc", "-silent", "-rcode", _RCODES, "-a", "-aaaa", "-cname", "-l", listf, "-o", out]
-    if wildcard_base:
-        cmd += ["-wd", wildcard_base]
-    if resp:
-        cmd += ["-resp"]
+    cmd = ["dnsx", "-duc", "-silent", *flags, "-l", listf, "-o", out]
     if rate and rate > 0:
         cmd += ["-rl", str(rate)]
     secs = time_for(len(names), rate, timeout)
@@ -182,48 +189,107 @@ def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, ra
     fsutil.remove(out)
     fsutil.remove(listf)
     why = _failed(result, secs)
-    resolved, nx, bad = _sort_answers(_complete_lines(result.stdout) if why else raw)
-    res = {"resolved": resolved, "unchecked": [], "lost": 0, "why": why, "detail": ""}
+    return result, (_complete_lines(result.stdout) if why else raw), why
+
+
+def _codes(names: list[str], flag: str, rate: int, timeout: int, dbg) -> tuple:
+    """Ask dnsx one query type per name and read each name's response code:
+    ({name: "NOERROR" | "NXDOMAIN" | other code | None for no reply}, why cut short or None)."""
+    _r, text, why = _run_dnsx(names, ["-rcode", _RCODES, flag], rate, timeout, dbg)
+    resolved, nx, bad = _sort_answers(text)
+    code: dict = {n: None for n in names}
+    code.update({n: "NXDOMAIN" for n in nx if n in code})
+    code.update({n: c for n, c in bad.items() if n in code})
+    code.update({n: "NOERROR" for n in resolved if n in code})
+    return code, why
+
+
+def resolve(names: list[str], *, wildcard_base: str = "", resp: bool = False, rate: int = DEFAULT_RATE,
+            timeout: int = 120, dbg=None) -> dict:
+    """Run dnsx over `names` (already cleaned by hostname()). Returns
+    {"resolved": [...], "unchecked": [...], "lost": n, "filtered": n, "why": str|None, "detail": str}:
+    `why` is set when a pass was cut short (then `resolved` is what was confirmed before that, unfiltered);
+    `unchecked` names got no usable answer; with `wildcard_base`, `filtered` names were dropped as wildcard-DNS
+    matches and `lost` counts names the filtering pass got no reply for (dnsx does not say which).
+
+    One CNAME query per name decides: NOERROR means the name exists - an address, an alias, or an alias whose
+    target is gone (a takeover candidate, which an A query would call NXDOMAIN) - and NXDOMAIN means it does not.
+    (dnsx reports the code of the last query type it sends, so asking A+AAAA+CNAME gave this same code for three
+    times the queries.) A server that mishandles CNAME queries (RFC 4074) answers SERVFAIL or NOTIMP, and a reply
+    can get lost: those names are asked once more, for A - unless most names failed, which is the resolver
+    refusing or failing, not one server. Wildcard filtering (dnsx -wd) then runs only on the names that resolve,
+    so a refused or failed name is reported as unchecked instead of vanishing in it."""
+    code, why = _codes(names, "-cname", rate, timeout, dbg)
+    usable = ("NOERROR", "NXDOMAIN")
+    again = [] if why else [n for n in names if code[n] not in usable]
+    if again and len(again) * 2 >= len(names):
+        # most names failed: the resolver refusing or down (asking again would only double that), or a zone whose
+        # servers cannot answer CNAME queries - a few A queries tell which
+        sample, again = again[:_SAMPLE], again[_SAMPLE:]
+        code_s, _ = _codes(sample, "-a", rate, timeout, dbg)
+        code.update({n: c for n, c in code_s.items() if c in usable})
+        if not any(c in usable for c in code_s.values()):
+            again = []
+    if again:
+        if dbg:
+            dbg(f"asking {len(again)} name(s) with no usable answer again (A query)")
+        code2, _why2 = _codes(again, "-a", rate, timeout, dbg)
+        code.update({n: c for n, c in code2.items() if c in usable})
+    resolved = [n for n in names if code[n] == "NOERROR"]
+    res = {"resolved": resolved, "unchecked": [], "lost": 0, "filtered": 0, "why": why, "detail": ""}
     if why:
         return res
-    if wildcard_base:
-        res["lost"] = _dropped(result)
-        if res["lost"]:
-            res["detail"] = f"no reply for {res['lost']}"
-        return res
-    answered = set(resolved) | nx | set(bad)
-    silent = [n for n in names if n not in answered]
-    res["unchecked"] = [n for n in names if n in bad] + silent
+    res["unchecked"] = [n for n in names if code[n] not in ("NOERROR", "NXDOMAIN")]
     counts: dict = {}
-    for code in bad.values():
-        counts[code] = counts.get(code, 0) + 1
-    parts = [f"{code} for {k}" for code, k in sorted(counts.items(), key=lambda x: -x[1])]
-    if silent:
-        parts.append(f"no reply for {len(silent)}")
-    res["detail"] = ", ".join(parts)
+    for n in res["unchecked"]:
+        c = code[n] or "no reply"
+        counts[c] = counts.get(c, 0) + 1
+    res["detail"] = ", ".join(f"{c} for {k}" for c, k in sorted(counts.items(), key=lambda x: -x[1]))
+    if wildcard_base and resolved:
+        result, text, why = _run_dnsx(resolved, ["-a", "-wd", wildcard_base], rate, timeout, dbg)
+        if why:
+            res["why"] = f"{why} while filtering wildcard DNS (the names listed are not filtered)"
+            return res
+        seen = set(resolved)
+        kept = [n for n in _sort_answers(text)[0] if n in seen]
+        res["lost"] = min(_dropped(result), len(resolved) - len(kept))
+        res["filtered"] = len(resolved) - len(kept) - res["lost"]
+        res["unfiltered"], res["resolved"] = resolved, kept
+        if res["lost"]:
+            res["detail"] = ", ".join(x for x in (res["detail"], f"no reply for {res['lost']} while filtering "
+                                                                 "wildcard DNS") if x)
     return res
 
 
 def run(args) -> int:
     dbg = debug_logger(args.debug)
+    domains = [domain_name(d) for d in (args.domain or "").split(",") if d.strip()]
+    if args.domain and (not domains or not all(domains)):
+        output_result([], args.output, f"not a valid domain: {args.domain!r}")
+        return 1
+    if args.wildcard and len(domains) > 1:
+        output_result([], args.output, "--wildcard filters against one --domain; give one domain per run")
+        return 1
     if args.domain and args.wordlist:                      # BRUTE mode
         if not os.path.isfile(args.wordlist):
             output_result([], args.output, f"wordlist not found: {args.wordlist}")
             return 1
-        given = _read_lines(args.wordlist)
-        names = _names_from(given, hostname(args.domain))
-        wd_base = args.domain
+        words = _read_lines(args.wordlist)
+        given = [w for d in domains for w in words]
+        names = [n for d in domains for n in _names_from(words, d)]
+        names = list(dict.fromkeys(names))
+        wd_base = domains[0]
     elif args.listfile:                                    # resolve a FILE
         if not os.path.isfile(args.listfile):
             output_result([], args.output, f"list not found: {args.listfile}")
             return 1
         given = _read_lines(args.listfile)
         names = _names_from(given)
-        wd_base = args.domain or _base_domain(names[0] if names else "")
+        wd_base = domains[0] if domains else _base_domain(names[0] if names else "")
     elif args.target and args.target.strip():              # single name (original behaviour)
         given = [args.target]
         names = _names_from(given)
-        wd_base = args.domain or _base_domain(names[0] if names else args.target)
+        wd_base = domains[0] if domains else _base_domain(names[0] if names else "")
     else:
         output_result([], args.output, "Nothing to resolve (give a name, --list FILE, or --domain+--wordlist).")
         return 1
@@ -243,8 +309,8 @@ def run(args) -> int:
         output_result(lines, args.output, f"{r['why']}: not all of the {n} name(s) were checked; "
                                           f"{len(lines)} resolved before it stopped{note}")
         return 1
-    dbg(f"dnsx: {len(lines)} of {n} resolve")
-    bad = len(r["unchecked"]) or r["lost"]
+    dbg(f"dnsx: {len(lines)} of {n} resolve" + (f" ({r['filtered']} dropped as wildcard DNS)" if r["filtered"] else ""))
+    bad = len(r["unchecked"]) + r["lost"]
     if bad:                                                # finished, but the resolver gave no answer for some
         output_result(lines, args.output,
                       f"dnsx could not check {bad} of the {n} name(s) - no usable DNS answer ({r['detail']}) - so "
@@ -258,23 +324,31 @@ def run(args) -> int:
 def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = False,
           rate: int = DEFAULT_RATE, timeout: int = 120, dbg=None, stats: dict | None = None) -> list[str] | None:
     """Resolve ``<word>.<domain>`` for each word in ``wordlist``; return the names that resolve. ``wildcard``
-    adds dnsx ``-wd`` filtering. Returns None when dnsx was cut short or exited with an error, or when the
-    resolver answered at most half of the words (refused, failed or silent - a resolver problem, not a domain
-    with no subdomains): a hard failure, distinct from ``[]`` (ran fine, nothing resolved). A few words with no
-    usable answer (a broken delegation, a lost packet) are counted in ``stats['unchecked']`` instead. Emits no
-    envelope, so callers can post-process the result (e.g. fall back to an unfiltered pass when filtering removed
-    everything). Throttled to ``rate`` words/sec; the timeout grows to fit the wordlist."""
-    names = _names_from(_read_lines(wordlist), hostname(domain))
+    adds dnsx ``-wd`` filtering (on the names that resolve; ``stats['unfiltered']`` keeps them all). Returns None
+    when the domain is not a valid name, when dnsx was cut short or exited with an error, or when the resolver
+    answered at most half of the words (refused, failed or silent - a resolver problem, not a domain with no
+    subdomains): a hard failure, distinct from ``[]`` (ran fine, nothing resolved). A few words with no usable
+    answer (a broken delegation, a lost packet) are counted in ``stats['unchecked']`` instead. Emits no envelope,
+    so callers can post-process the result. Throttled to ``rate`` words/sec; the timeout grows to fit."""
+    base = domain_name(domain)
+    if not base:
+        if dbg:
+            dbg(f"not a valid domain: {domain!r}")
+        return None
+    names = _names_from(_read_lines(wordlist), base)
     if not names:
         return []
-    r = resolve(names, wildcard_base=domain if wildcard else "", resp=resp, rate=rate, timeout=timeout, dbg=dbg)
-    bad = len(r["unchecked"]) or r["lost"]
+    r = resolve(names, wildcard_base=base if wildcard else "", resp=resp, rate=rate, timeout=timeout, dbg=dbg)
+    bad = len(r["unchecked"]) + r["lost"]
     if stats is not None:
         stats["unchecked"] = bad
+        stats["filtered"] = r["filtered"]
     if r["why"] or bad * 2 >= len(names):
         if dbg:
             dbg(f"{r['why'] or 'no usable DNS answer (' + r['detail'] + ')'}: no complete result")
         return None
     if bad and dbg:
         dbg(f"{bad} of {len(names)} word(s) got no usable answer ({r['detail']})")
+    if stats is not None:
+        stats["unfiltered"] = r.get("unfiltered", r["resolved"])
     return r["resolved"]

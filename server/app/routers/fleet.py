@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import case, func, or_
+from sqlalchemy import case, func, or_, update
 from sqlmodel import Session, select
 
 from ..activity import log_activity
@@ -104,11 +104,10 @@ def delete_runner(runner_id: int, session: Session = Depends(get_session)):
         raise HTTPException(404)
     if r.internal:
         raise HTTPException(400, "the built-in scanner can't be removed — set its concurrency to 0 to idle it")
-    for job in session.exec(select(Job).where(Job.runner_id == runner_id)).all():
-        if job.status in ("claimed", "running"):
-            job.status = "pending"
-        job.runner_id = None
-        session.add(job)
+    # its in-flight jobs go back to the queue - only those still in flight (one may have been cancelled meanwhile)
+    session.execute(update(Job).where(Job.runner_id == runner_id, Job.status.in_(("claimed", "running")))
+                    .values(status="pending", runner_id=None))
+    session.execute(update(Job).where(Job.runner_id == runner_id).values(runner_id=None))
     name = r.name or f"scanner #{r.id}"
     session.delete(r)
     session.commit()

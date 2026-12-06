@@ -382,8 +382,8 @@ def resume(scan_id: int, session: Session = Depends(get_session)):
         session.add(scan)
         session.commit()
         log_activity(session, "scan_resumed", f"Scan '{scan.name}' resumed", scan_id=scan_id)
-        if maybe_finish_scan(session, scan_id):
-            on_scan_done(session, scan)
+        if rn := maybe_finish_scan(session, scan_id):
+            on_scan_done(session, scan, rn)
     return {"ok": True, "status": scan.status}
 
 
@@ -505,8 +505,8 @@ def remove_targets(scan_id: int, body: TargetIds, session: Session = Depends(get
         session.execute(delete(Target).where(Target.scan_id == scan_id, Target.id.in_(ids),
                                              Target.stage == SEED))
         session.commit()
-        if maybe_finish_scan(session, scan_id):
-            on_scan_done(session, session.get(Scan, scan_id))
+        if rn := maybe_finish_scan(session, scan_id):
+            on_scan_done(session, session.get(Scan, scan_id), rn)
     return {"removed": len(ids)}
 
 

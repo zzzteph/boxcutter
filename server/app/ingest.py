@@ -14,6 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from sqlalchemy import update
 from sqlmodel import Session, select
 
 from .activity import log_activity
@@ -40,6 +41,7 @@ def ingest_job(session: Session, job: Job) -> None:
     # a run starting meanwhile may move stage indexes (queue.start_run): read the job's stage and write
     # everything that carries it under the same lock. The commit ends the read snapshot taken before the lock
     # (MySQL's REPEATABLE READ would otherwise keep showing the pre-remap row).
+    session.commit()                                # never wait for the lock inside a write transaction
     with plan_lock(job.scan_id):
         session.commit()
         session.refresh(job)
@@ -113,22 +115,22 @@ def ingest_job(session: Session, job: Job) -> None:
         # its next stage is still being enqueued
         promote_items(session, scan, job.stage, produced)
 
-    session.refresh(job)
-    if job.status != "saving":                      # cancelled meanwhile (scan stopped / re-run / deleted)
-        job.result_json = ""
-        session.add(job)
+        # retry a failed job up to the cap, else mark it failed. Only from 'saving': a stop or a new run may have
+        # cancelled it since it was read, and that must not be overwritten.
+        vals: dict = {"error": error, "result_json": ""}
+        if error:
+            vals["status"] = "pending" if job.attempts < settings.job_max_attempts else "failed"
+            if vals["status"] == "pending":
+                vals["runner_id"] = None
+        else:
+            vals["status"] = "done"
+        res = session.execute(update(Job).where(Job.id == job.id, Job.status == "saving").values(**vals))
         session.commit()
-        return
-    if error:                                       # retry a failed job up to the cap, else mark it failed
-        job.status = "pending" if job.attempts < settings.job_max_attempts else "failed"
-        if job.status == "pending":
-            job.runner_id = None
-    else:
-        job.status = "done"
-    job.error = error
-    job.result_json = ""
-    session.add(job)
-    session.commit()
+        if res.rowcount != 1:                       # cancelled meanwhile (scan stopped / re-run / deleted)
+            session.execute(update(Job).where(Job.id == job.id).values(result_json=""))
+            session.commit()
+            return
+        session.refresh(job)
 
     if error:
         if job.status == "pending":
@@ -143,8 +145,8 @@ def ingest_job(session: Session, job: Job) -> None:
                          scan_id=job.scan_id, severity="critical")
     if new_findings:
         notify_findings(session, scan.name, new_findings)
-    if maybe_finish_scan(session, job.scan_id):
-        on_scan_done(session, session.get(Scan, job.scan_id))
+    if rn := maybe_finish_scan(session, job.scan_id):
+        on_scan_done(session, session.get(Scan, job.scan_id), rn)
 
 
 def ingest_pending(limit: int = _BATCH) -> int:
@@ -162,16 +164,15 @@ def ingest_pending(limit: int = _BATCH) -> int:
             except Exception as e:  # noqa: BLE001 - one bad result must never stall the others
                 session.rollback()
                 job = session.get(Job, jid)
-                if job is not None and job.status == "saving":
-                    job.status, job.result_json = "failed", ""
-                    job.error = f"could not process the result: {str(e)[:300]}"
-                    job.finished_at = job.finished_at or datetime.now(timezone.utc)
-                    session.add(job)
+                if job is not None and session.execute(update(Job).where(Job.id == jid, Job.status == "saving").values(
+                        status="failed", result_json="", error=f"could not process the result: {str(e)[:300]}",
+                        finished_at=job.finished_at or datetime.now(timezone.utc))).rowcount == 1:
                     session.commit()
+                    session.refresh(job)
                     log_activity(session, "job_failed", f"Could not process a result of job #{jid}: {str(e)[:200]}",
                                  scan_id=job.scan_id, severity="warn")
-                    if maybe_finish_scan(session, job.scan_id):
-                        on_scan_done(session, session.get(Scan, job.scan_id))
+                    if rn := maybe_finish_scan(session, job.scan_id):
+                        on_scan_done(session, session.get(Scan, job.scan_id), rn)
         n += 1
     return n
 
