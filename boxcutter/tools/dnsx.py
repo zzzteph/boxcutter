@@ -7,12 +7,15 @@ Modes (pick one):
 Add --wildcard (with --domain, or a base inferred from the names) to DROP wildcard-DNS false positives, and --resp to
 include the resolved A/CNAME record on each line (host [A] 1.2.3.4  /  host [CNAME] target).
 
-Throttled by default: --rate names per second (each name costs about 3 queries - A, AAAA, CNAME - plus one more
-with --wildcard, and dnsx retries a name that gets no answer). dnsx itself runs 100 threads with no limit, a burst
-of thousands of queries a second that floods a home or office network. The process timeout grows with the number
-of names so a throttled run is not cut short. A run that is cut short anyway, or that exits with an error, is
-reported as an error (exit 1) - never as a complete answer. Its data holds the names confirmed before it stopped;
-with --wildcard that is nothing, because dnsx reports wildcard-filtered names only at the very end."""
+Throttled by default: --rate names per second. A name that resolves costs 3 queries (A, AAAA, CNAME); one that
+does not costs 6, because dnsx asks again when an answer is empty; --wildcard adds more. dnsx itself runs 100
+threads with no limit, a burst of thousands of queries a second that floods a home or office network. The process
+timeout grows with the number of names so a throttled run is not cut short.
+
+A run that is cut short, exits with an error, or got no DNS answer at all for some names (resolver unreachable or
+overloaded - dnsx only warns and exits 0) is reported as an error (exit 1), never as a complete answer: a name
+it could not ask about is not a name that does not resolve. The data holds the names it did confirm; after a
+timeout or crash with --wildcard that is nothing, because dnsx reports wildcard-filtered names only at the end."""
 
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ from ..core.args import add_common_args
 from ..core.envelope import debug_logger, output_result
 
 NAME = "dnsx"
-DEFAULT_RATE = 50          # names per second (about 3 DNS queries each: A, AAAA, CNAME; 4 with -wd)
+DEFAULT_RATE = 50          # names per second (3 DNS queries each - A, AAAA, CNAME - or 6 for a name that does not resolve)
 KIND = "urls"
 HELP = ("Resolve names, brute-force a domain (--domain --wordlist), and filter wildcards (--wildcard). "
         "A/AAAA/CNAME; --resp adds the record.")
@@ -91,6 +94,15 @@ def _printed_lines(stdout: str) -> list[str]:
     if not text.endswith("\n"):
         text = text[: text.rfind("\n") + 1]
     return _clean_lines(text)
+
+
+# dnsx's own count of names it never got a DNS response for (it still exits 0)
+_DROPPED = re.compile(r"(\d+) domains? failed to resolve")
+
+
+def _dropped(result) -> int:
+    m = _DROPPED.search(result.stderr or "")
+    return int(m.group(1)) if m else 0
 
 
 def _failed(result, timeout: int) -> str | None:
@@ -162,6 +174,12 @@ def run(args) -> int:
         return 1
     lines = _clean_lines(raw)
     dbg(f"dnsx: {len(lines)} resolved line(s)")
+    dropped = _dropped(result)
+    if dropped:                                            # finished, but never got to ask about some names
+        output_result(lines, args.output, f"dnsx got no DNS answer for {dropped} of the {names} name(s) (resolver "
+                                          f"unreachable or overloaded), so they were not checked; "
+                                          f"{len(lines)} resolved")
+        return 1
     output_result(lines, args.output)
     return 0
 
@@ -170,8 +188,9 @@ def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = Fa
           rate: int = DEFAULT_RATE, timeout: int = 120, dbg=None) -> list[str] | None:
     """Resolve ``<word>.<domain>`` for each word in ``wordlist``; return the resolved lines
     (``host`` or ``host [A] 1.2.3.4`` with --resp). ``wildcard`` adds dnsx ``-wd`` filtering.
-    Returns None when dnsx exited with an error or was cut short by the timeout (a hard failure; a partial
-    list would read as a complete answer) - distinct from ``[]`` (ran fine, nothing resolved). Emits no envelope,
+    Returns None when dnsx exited with an error, was cut short by the timeout, or got no DNS answer for some
+    words (a hard failure; a partial list would read as a complete answer) - distinct from ``[]`` (ran fine,
+    nothing resolved). Emits no envelope,
     so callers can post-process the result (e.g. fall back to an unfiltered pass when filtering removed
     everything). Throttled to ``rate`` words/sec; the timeout grows to fit the wordlist."""
     cmd = ["dnsx", "-duc", "-rcode", "noerror", "-silent", "-a", "-aaaa", "-cname",
@@ -191,7 +210,8 @@ def brute(domain: str, wordlist: str, *, wildcard: bool = False, resp: bool = Fa
     result = process.run(cmd, timeout=timeout)
     raw = fsutil.read_text(result_file)
     fsutil.remove(result_file)
-    why = _failed(result, timeout)
+    why = _failed(result, timeout) or (f"dnsx got no DNS answer for {_dropped(result)} name(s)"
+                                       if _dropped(result) else None)
     if why:
         if dbg:
             dbg(f"{why}: partial result discarded")

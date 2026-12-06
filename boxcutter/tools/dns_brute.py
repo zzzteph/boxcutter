@@ -1,8 +1,9 @@
 """dns-brute - subdomain brute-force with a bundled default wordlist (wraps dnsx).
 
-Active and loud (about 4,000 DNS queries for the bundled 1,000 words - A, AAAA, CNAME and a wildcard check per
-word - and up to about 7,000 when smart mode retries without wildcard filtering), so no built-in recon workflow
-runs it any more; call it on its own when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
+Active and loud: about 8,000 DNS queries for the bundled 1,000 words (most words do not resolve, and dnsx asks
+twice for each of A, AAAA and CNAME when the answer is empty, plus a wildcard check), and up to about 14,000 when
+smart mode retries without wildcard filtering. So no built-in recon workflow runs it any more; call it on its own
+when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
 
 Convenience over `dnsx --domain <d> --wordlist <FILE>`: give just the domain and it resolves
 ``<word>.<domain>`` for every word in boxcutter's bundled subdomain wordlist (``data/subdomains.txt``),
@@ -74,7 +75,8 @@ def run(args) -> int:
             lines, note = _brute(False), "off (fell back: -wd removed all results)"
 
     if lines is None:
-        output_result([], args.output, "dnsx failed or timed out: no complete result")
+        output_result([], args.output, "dnsx failed, timed out, or got no DNS answer for some words: "
+                                       "no complete result")
         return 1
     dbg(f"dns-brute: {len(lines)} resolved (wildcard {note})")
     output_result(lines, args.output, extra={"domain": args.domain, "wildcard": note, "count": len(lines)})

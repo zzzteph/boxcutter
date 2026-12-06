@@ -335,35 +335,48 @@ def atomic_stage(t: Template, frm=None, input_name: str = "all", args: str = "",
             "from": list(frm if frm is not None else [SEED]), "input": input_name, "args": args or ""}
 
 
-_EXACT = ("template_id", "engine", "kind", "input", "args")
-_LOOSE = ("template_id", "engine", "kind")
+_STEP_KEYS = ("template_id", "engine", "kind", "input", "args")
 
 
-def _stage_identity(st: dict, keys: tuple = _EXACT) -> str:
-    """What a step IS, independent of where it sits in the plan: its template, tool, input and arguments
-    (as one string, so a plan saved by an older version with list-valued fields still compares)."""
-    return json.dumps([st.get(k) for k in keys], default=str)
+def _stage_identities(plan: list[dict], wired: bool) -> list[str]:
+    """What each step IS, independent of where it sits in the plan: its template, tool, input and arguments
+    (one string, so a plan saved by an older version with list-valued fields still compares). `wired` adds what
+    feeds it, recursively, which tells two identical steps on different inputs apart."""
+    memo: dict = {}
+
+    def ident(i: int) -> str:
+        if i not in memo:
+            memo[i] = "cycle"
+            st = plan[i]
+            parents = sorted(ident(p) if isinstance(p, int) and 0 <= p < len(plan) else str(p)
+                             for p in (st.get("from") or [])) if wired else []
+            memo[i] = json.dumps([[st.get(k) for k in _STEP_KEYS], parents], default=str)
+        return memo[i]
+    return [ident(i) for i in range(len(plan))]
 
 
 def stage_map(old: list[dict], new: list[dict]) -> dict:
-    """old stage index -> new stage index (None when the step is gone). Steps are matched by identity in order
-    of occurrence: first exactly, then - for a step whose input or arguments were edited - by template and tool
-    alone. A built-in workflow that gains or loses a step (dns-brute left recon in 0.12.1) shifts every later
-    index; rows that stored the old index must follow their step, or a re-run reconciles a finding against a
-    different step - and deletes it as 'no longer found' when that other step ran clean on the same target."""
+    """old stage index -> new stage index (None when the step is gone). A built-in workflow that gains or loses
+    a step (dns-brute left recon in 0.12.1) shifts every later index; rows that stored the old index must follow
+    their step, or a re-run reconciles a finding against a different step - and deletes it as 'no longer found'
+    when that other step ran clean on the same target.
+
+    Steps match only when they run the same check: same template, tool, input and arguments - first together
+    with what feeds them, then (for a step whose inputs changed, e.g. everything after the removed dns-brute)
+    on their own, in order of occurrence. A step that was edited or replaced by a different one maps to None:
+    re-associating it would let a check that never looked for a finding delete it."""
     out: dict = {i: None for i in range(len(old))}
     taken: set = set()
-    for keys in (_EXACT, _LOOSE):
+    for wired in (True, False):
+        old_ids, new_ids = _stage_identities(old, wired), _stage_identities(new, wired)
         where: dict = {}
-        for j, st in enumerate(new):
+        for j, ident in enumerate(new_ids):
             if j not in taken:
-                where.setdefault(_stage_identity(st, keys), []).append(j)
-        for i, st in enumerate(old):
-            if out[i] is None:
-                js = where.get(_stage_identity(st, keys))
-                if js:
-                    out[i] = js.pop(0)
-                    taken.add(out[i])
+                where.setdefault(ident, []).append(j)
+        for i, ident in enumerate(old_ids):
+            if out[i] is None and where.get(ident):
+                out[i] = where[ident].pop(0)
+                taken.add(out[i])
     return out
 
 

@@ -92,7 +92,7 @@ CATALOG: dict[str, tuple] = {
     "subfinder": ("tool", "subfinder — passive subdomains", "Tools", "domain", "hosts", "quick",
                   "Subdomains of a domain from passive sources."),
     "dns-brute": ("tool", "DNS brute-force", "Tools", "domain", "hosts", "quick",
-                  "Active: resolves <word>.<domain> for every word in the bundled 1,000-word list (about 4,000 "
+                  "Active: resolves <word>.<domain> for every word in the bundled 1,000-word list (about 8,000 "
                   "DNS queries per domain). Not part of any built-in workflow - run it on its own when you want it."),
     "dnsx": ("tool", "dnsx — resolve hostnames", "Tools", "host", "hosts", "quick",
              "Keeps the hostnames that resolve in DNS."),

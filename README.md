@@ -68,10 +68,11 @@ boxcutter raw nuclei -u https://example.com -t cves
 `swagger-endpoints` · `graphql-detect` `graphql-audit`.
 
 Recon never brute-forces DNS: the built-in workflows find subdomains passively (subfinder, web archives) and
-`dnsx` only checks that those names resolve - one job per name, about 3 queries each (A, AAAA, CNAME). Run on a
-list (`dnsx --list FILE`), dnsx is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads
-with no limit, which floods a home or office network). `dns-brute` (about 4,000 queries per domain for the bundled
-1,000 words, up to about 7,000 when it retries without wildcard filtering) runs only when you call it.
+`dnsx` only checks that those names resolve - one job per name, 3 queries for a name that resolves (A, AAAA,
+CNAME) and 6 for one that does not (dnsx asks again when an answer is empty). Run on a list (`dnsx --list FILE`),
+dnsx is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 threads with no limit, which floods a
+home or office network). `dns-brute` (about 8,000 queries per domain for the bundled 1,000 words, up to about
+14,000 when it retries without wildcard filtering) runs only when you call it.
 
 Safe by default: `harvest` never follows logout/delete-looking links (add more with `--exclude REGEX`),
 `--read-only` makes it fill only search boxes and skip save/post/add-style buttons, and `-H` session headers

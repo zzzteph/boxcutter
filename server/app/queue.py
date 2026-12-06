@@ -166,14 +166,18 @@ def promote_items(session: Session, scan: Scan, stage: int, items: list) -> int:
 
 
 # ---- run lifecycle ------------------------------------------------------------------------------------------
+# Held while a run starts (stage indexes may be remapped) and while a result is written with its job's stage:
+# a result read before a remap and written after it would land on whatever step now has the old index.
+PLAN_LOCK = threading.RLock()
 _PARK = 1_000_000          # temporary offset while stage indexes are rewritten (keeps old and new apart)
 
 
 def remap_stages(session: Session, scan_id: int, old: list[dict], new: list[dict]) -> None:
     """The scan's workflow changed since its last run (an upgrade edited a built-in, or the user edited theirs):
     move every stored stage index - findings, assets, fan-out targets, jobs - to where its step now sits. Rows of
-    a step that no longer exists go to ORPHAN: kept (findings stay listed and become 'unconfirmed', assets stay
-    in the inventory) but never matched to another step."""
+    a step that no longer exists (or was edited into a different check) go to ORPHAN: kept - findings stay listed
+    as 'unconfirmed', assets stay in the inventory - until a current step reports the same finding or asset
+    again, which then owns it (diff.upsert_finding / upsert_items)."""
     m = stage_map(old, new)
     moves = {i: j for i, j in m.items() if i != j}
     if not moves:
@@ -190,6 +194,15 @@ def remap_stages(session: Session, scan_id: int, old: list[dict], new: list[dict
 def start_run(session: Session, scan: Scan) -> int:
     """Start a (new) run of a scan: snapshot the current plan of its template, bump run_no, cancel anything
     left over from the previous run, and enqueue the entry stages. Returns the jobs enqueued."""
+    with PLAN_LOCK:
+        _new_run(session, scan)
+    n = enqueue_entry_stages(session, scan)
+    if n == 0:
+        maybe_finish_scan(session, scan.id)
+    return n
+
+
+def _new_run(session: Session, scan: Scan) -> None:
     tmpl = session.get(Template, scan.template_id) if scan.template_id else None
     if tmpl is not None:
         try:
@@ -216,10 +229,6 @@ def start_run(session: Session, scan: Scan) -> int:
     scan.finished_at = None
     session.add(scan)
     session.commit()
-    n = enqueue_entry_stages(session, scan)
-    if n == 0:
-        maybe_finish_scan(session, scan.id)
-    return n
 
 
 def maybe_finish_scan(session: Session, scan_id: int) -> bool:

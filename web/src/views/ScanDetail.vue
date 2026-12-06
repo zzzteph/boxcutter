@@ -488,7 +488,7 @@ onUnmounted(stopLive)
               <td data-label="Value" style="word-break:break-all">
                 <a v-if="/^https?:\/\//.test(it.value)" :href="it.value" target="_blank" rel="noopener">{{ it.value }}</a><code v-else>{{ it.value }}</code></td>
               <td data-label="Type"><span class="atype">{{ it.asset_type }}</span></td>
-              <td v-if="stages.length > 1" data-label="Step" class="muted">{{ it.stage + 1 }}. {{ stages[it.stage]?.title }}</td>
+              <td v-if="stages.length > 1" data-label="Step" class="muted">{{ stages[it.stage] ? `${it.stage + 1}. ${stages[it.stage].title}` : 'a removed step' }}</td>
               <td data-label="Found on" style="word-break:break-all">{{ it.target }}</td>
               <td data-label="Seen" class="muted" style="white-space:nowrap">{{ timeAgo(it.last_seen) }}</td>
             </tr>
@@ -516,7 +516,7 @@ onUnmounted(stopLive)
             <template v-for="j in jobs" :key="j.id">
               <tr style="cursor:pointer" :class="{ sel: selJob === j.id }" @click="toggleJob(j)">
                 <td data-label="Target" style="word-break:break-all">{{ j.target }}</td>
-                <td v-if="stages.length > 1" data-label="Step" class="muted">{{ j.stage + 1 }}. {{ j.step }}</td>
+                <td v-if="stages.length > 1" data-label="Step" class="muted">{{ j.stage >= 0 && j.step ? `${j.stage + 1}. ${j.step}` : 'a removed step' }}</td>
                 <td data-label="Status"><span class="state" :class="'st-' + j.status" :title="JOB_STATUS_HELP[j.status] || ''">{{ j.status }}</span>
                   <span v-if="j.attempts > 1" class="muted" style="font-size:12px"> · try {{ j.attempts }}</span>
                   <div v-if="j.error && ['failed', 'pending'].includes(j.status)" class="jerr" :title="j.error">{{ j.status === 'pending' ? 'retrying: ' : '' }}{{ j.error }}</div></td>

@@ -94,6 +94,9 @@ def upsert_items(session: Session, scan_id: int, kind: str, target: str, items: 
         if have:
             session.execute(update(ScanItem).where(ScanItem.id.in_(list(have.values())))
                             .values(last_seen=at, run_no=run_no))
+            if stage >= 0:                    # assets of a removed step: the step that finds them now owns them
+                session.execute(update(ScanItem).where(ScanItem.id.in_(list(have.values())), ScanItem.stage < 0)
+                                .values(stage=stage))
         new = [{"scan_id": scan_id, "target": target[:1024], "template_kind": kind, "fingerprint": fp,
                 "value": rows[fp][0][:2048], "asset_type": classify_asset(rows[fp][0]),
                 "label": (rows[fp][1] or "")[:400], "cls": (rows[fp][2] or "")[:120], "stage": stage,
@@ -140,6 +143,8 @@ def upsert_finding(session: Session, scan_id: int, kind: str, target: str, f: di
         existing.raw_json = raw
         if existing.state in ("unconfirmed", "resolved"):
             existing.state = "open"           # re-checked and still there
+        if (existing.stage or 0) < 0 <= stage:
+            existing.stage = stage            # its step was removed (orphaned): the step that reports it now owns it
         session.add(existing)
         return fp, False
     finding = Finding(
