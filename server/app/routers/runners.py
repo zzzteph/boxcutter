@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import update
 from sqlmodel import Session, select
 
 from .. import ingest
@@ -140,13 +141,14 @@ def job_result(job_id: int, body: ResultIn, runner: Runner = Depends(current_run
         raise HTTPException(404)
     if job.status not in ("claimed", "running"):        # already saved / resolved (stopped, deleted, reassigned)
         return {"ok": True, "ignored": True}
-    job.result_json = json.dumps({"envelope": body.envelope or {}, "error": body.error})
-    job.output = (body.report or "")[:20000]
-    job.error = body.error
-    job.status = "saving"
-    job.finished_at = datetime.now(timezone.utc)
-    session.add(job)
+    # conditional: a new run may have cancelled the job since it was read - never write 'saving' over that
+    res = session.execute(update(Job).where(Job.id == job.id, Job.status.in_(("claimed", "running"))).values(
+        result_json=json.dumps({"envelope": body.envelope or {}, "error": body.error}),
+        output=(body.report or "")[:20000], error=body.error, status="saving",
+        finished_at=datetime.now(timezone.utc)))
     session.commit()
+    if res.rowcount != 1:
+        return {"ok": True, "ignored": True}
     ingest.wake()
     return {"ok": True}
 

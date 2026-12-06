@@ -53,7 +53,7 @@ from ..core.envelope import (
     set_output_kind,
 )
 from ..tools.registry import BY_NAME
-from ._common import call, finding, run_workflow
+from ._common import call, call_env, finding, run_workflow
 from .filters import FILTERS, PARAM_FILTERS
 
 
@@ -276,13 +276,22 @@ def _run_step_body(step: dict, variables: dict, args, dbg) -> None:
 
 
 def _run_alive(step: dict, variables: dict, args, dbg) -> None:
-    """Keep the hosts that resolve (dnsx line starts with the host name)."""
+    """Keep the hosts that resolve (dnsx line starts with the host name). A host dnsx could not check (the
+    resolver refused, failed or never answered, or dnsx itself failed) is kept too: unknown is not 'does not
+    resolve', and dropping it would silently shrink the scan during a DNS outage."""
     dnsx = BY_NAME.get("dnsx")
     keep: list[str] = []
     for host in _resolve_list(step["alive"], variables):
         dbg(f"dnsx {host}")
-        lines = call(dnsx, [host], args) if dnsx else []
+        if not dnsx:
+            keep.append(host)
+            continue
+        env = call_env(dnsx, [host], args)
+        lines = env.get("data") if isinstance(env.get("data"), list) else []
         if any(isinstance(line, str) and line.startswith(host) for line in lines):
+            keep.append(host)
+        elif env.get("error"):
+            dbg(f"  dnsx could not check {host} ({str(env['error'])[:160]}); kept")
             keep.append(host)
     _store(step, variables, keep)
 

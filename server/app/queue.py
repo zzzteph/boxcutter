@@ -166,9 +166,20 @@ def promote_items(session: Session, scan: Scan, stage: int, items: list) -> int:
 
 
 # ---- run lifecycle ------------------------------------------------------------------------------------------
-# Held while a run starts (stage indexes may be remapped) and while a result is written with its job's stage:
-# a result read before a remap and written after it would land on whatever step now has the old index.
-PLAN_LOCK = threading.RLock()
+# One lock per scan, held while a run starts (stage indexes may be remapped) and while a result is written with
+# its job's stage: a result read before a remap and written after it would land on whatever step now has the old
+# index. Per scan, so a big result of one scan never holds up starting another.
+_PLAN_LOCKS: dict = {}
+_PLAN_LOCKS_GUARD = threading.Lock()
+
+
+def plan_lock(scan_id: int) -> threading.RLock:
+    with _PLAN_LOCKS_GUARD:
+        lock = _PLAN_LOCKS.get(scan_id)
+        if lock is None:
+            lock = _PLAN_LOCKS[scan_id] = threading.RLock()
+        return lock
+
 _PARK = 1_000_000          # temporary offset while stage indexes are rewritten (keeps old and new apart)
 
 
@@ -194,7 +205,7 @@ def remap_stages(session: Session, scan_id: int, old: list[dict], new: list[dict
 def start_run(session: Session, scan: Scan) -> int:
     """Start a (new) run of a scan: snapshot the current plan of its template, bump run_no, cancel anything
     left over from the previous run, and enqueue the entry stages. Returns the jobs enqueued."""
-    with PLAN_LOCK:
+    with plan_lock(scan.id):
         _new_run(session, scan)
     n = enqueue_entry_stages(session, scan)
     if n == 0:
@@ -203,6 +214,11 @@ def start_run(session: Session, scan: Scan) -> int:
 
 
 def _new_run(session: Session, scan: Scan) -> None:
+    # The caller loaded `scan` before the lock: another start_run (a double click, the scheduler) may have
+    # committed a new plan and run number since. Commit what the caller changed, end the read snapshot and reload,
+    # or the stale plan would be remapped a second time onto rows already renumbered.
+    session.commit()
+    session.refresh(scan)
     tmpl = session.get(Template, scan.template_id) if scan.template_id else None
     if tmpl is not None:
         try:

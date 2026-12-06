@@ -7,7 +7,9 @@ when you want it. Throttled like dnsx (--rate words/sec, 0 = unthrottled).
 
 Convenience over `dnsx --domain <d> --wordlist <FILE>`: give just the domain and it resolves
 ``<word>.<domain>`` for every word in boxcutter's bundled subdomain wordlist (``data/subdomains.txt``),
-overridable with --wordlist. --resp appends the resolved A/CNAME record to each line.
+overridable with --wordlist. Blank lines, comments and words that cannot form a hostname are skipped. If the
+resolver answers at most half of the words (refused, failed or silent) the run is an error, not "no subdomains";
+a few words without a usable answer are counted in the envelope's ``unchecked``.
 
 Wildcard-DNS filtering (dnsx ``-wd``) is chosen with --wildcard:
   smart (default) - run WITH -wd, but if it removes EVERY result, retry WITHOUT it and return that set.
@@ -43,7 +45,7 @@ def add_arguments(parser) -> None:
                         help="wildcard-DNS filtering (dnsx -wd): 'smart' (default) filters but falls back to "
                              "unfiltered when -wd removes ALL results (the CDN case); 'on' always filters; "
                              "'off' never filters")
-    parser.add_argument("--resp", action="store_true", help="append the resolved A/CNAME record to each line")
+    parser.add_argument("--resp", action="store_true", help="kept for compatibility; has no effect")
     parser.add_argument("--rate", type=int, default=dnsx.DEFAULT_RATE,
                         help=f"words resolved per second, each an A+AAAA+CNAME lookup [{dnsx.DEFAULT_RATE}]; "
                              "0 = unthrottled (dnsx's 100-thread burst)")
@@ -58,9 +60,11 @@ def run(args) -> int:
         output_result([], args.output, f"wordlist not found: {wordlist}")
         return 1
 
+    stats: dict = {}
+
     def _brute(wildcard: bool):
         return dnsx.brute(args.domain, wordlist, wildcard=wildcard, resp=args.resp,
-                          rate=args.rate, timeout=args.timeout, dbg=dbg)
+                          rate=args.rate, timeout=args.timeout, dbg=dbg, stats=stats)
 
     if args.wildcard == "off":
         lines, note = _brute(False), "off"
@@ -72,12 +76,15 @@ def run(args) -> int:
             note = "on"
         else:                                    # -wd removed every result: fall back to unfiltered
             dbg("wildcard (-wd) removed all results; retrying without it")
-            lines, note = _brute(False), "off (fell back: -wd removed all results)"
+            lines, note = _brute(False), "off (fell back: the -wd pass kept nothing)"
 
     if lines is None:
-        output_result([], args.output, "dnsx failed, timed out, or got no DNS answer for some words: "
-                                       "no complete result")
+        output_result([], args.output, "dnsx failed, timed out, or the resolver did not answer most of the "
+                                       "words: no complete result")
         return 1
     dbg(f"dns-brute: {len(lines)} resolved (wildcard {note})")
-    output_result(lines, args.output, extra={"domain": args.domain, "wildcard": note, "count": len(lines)})
+    extra = {"domain": args.domain, "wildcard": note, "count": len(lines)}
+    if stats.get("unchecked"):
+        extra["unchecked"] = stats["unchecked"]          # words with no usable answer (best-effort discovery)
+    output_result(lines, args.output, extra=extra)
     return 0

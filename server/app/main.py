@@ -26,18 +26,24 @@ from .security import BasicAuthMiddleware
 from .seed import seed
 
 
+def _sweep(cycle: int) -> None:
+    with Session(engine) as s:
+        verify_jobs(s)                      # the job watchdog: no job hangs as "running"
+        reconcile_drained_scans(s)
+        run_due_schedulers(s)
+        if cycle % 20 == 0:                 # ~ every 10 min: trim old log rows + cap each job's live log
+            prune_logs(s, settings.activity_retention_days)
+            cap_job_events(s, settings.log_max_events_per_job)
+
+
 async def _sweeper() -> None:
+    # The sweep is blocking database work (and starting a scheduled run waits for that scan's result ingestion):
+    # it runs in a worker thread so the event loop - every API request and scanner heartbeat - never waits on it.
     cycle = 0
     while True:
+        cycle += 1
         try:
-            with Session(engine) as s:
-                verify_jobs(s)                      # the job watchdog: no job hangs as "running"
-                reconcile_drained_scans(s)
-                run_due_schedulers(s)
-                cycle += 1
-                if cycle % 20 == 0:      # ~ every 10 min: trim old log rows + cap each job's live log
-                    prune_logs(s, settings.activity_retention_days)
-                    cap_job_events(s, settings.log_max_events_per_job)
+            await asyncio.to_thread(_sweep, cycle)
         except Exception:  # noqa: BLE001 - the sweeper must never die
             pass
         await asyncio.sleep(30)

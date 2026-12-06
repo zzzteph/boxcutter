@@ -74,6 +74,12 @@ dnsx is throttled to 50 names a second (`--rate`; dnsx on its own fires 100 thre
 home or office network). `dns-brute` (about 8,000 queries per domain for the bundled 1,000 words, up to about
 14,000 when it retries without wildcard filtering) runs only when you call it.
 
+Only a real "no such name" (NXDOMAIN) counts as "does not resolve". A name the resolver did not answer usably
+(SERVFAIL, REFUSED, no reply) is *unchecked*: dnsx then exits 1, `data` holds the names that did resolve and the
+envelope's `unchecked` lists the rest, so a refusing or overloaded resolver can never turn into "nothing resolves".
+The yaml `alive` step keeps hosts dnsx could not check. Blank, comment and malformed lines in a list or wordlist
+are skipped, not counted as failures. `--resp` is kept for old command lines and has no effect.
+
 Safe by default: `harvest` never follows logout/delete-looking links (add more with `--exclude REGEX`),
 `--read-only` makes it fill only search boxes and skip save/post/add-style buttons, and `-H` session headers
 go only to the target and `--scope` hosts, never to CDNs or analytics. `graphql-audit` lists but does not call

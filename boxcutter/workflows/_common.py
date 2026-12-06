@@ -116,6 +116,12 @@ def _parse_overrides(items: list[str] | None) -> dict[str, list[str]]:
 
 
 def call(module, base_argv: list[str], args, dbg=None) -> list:
+    """The data list of :func:`call_env`."""
+    data = call_env(module, base_argv, args, dbg).get("data", [])
+    return data if isinstance(data, list) else []
+
+
+def call_env(module, base_argv: list[str], args, dbg=None) -> dict:
     """Run ``module`` with ``base_argv`` plus the user's ``--arg`` override, and
     propagate any workflow ``--header`` to tools that support one.
 
@@ -133,8 +139,7 @@ def call(module, base_argv: list[str], args, dbg=None) -> list:
     env = run_tool(module, argv)
     if dbg and env.get("error"):
         dbg(f"  {module.NAME} error: {env['error']}")
-    data = env.get("data", [])
-    return data if isinstance(data, list) else []
+    return env if isinstance(env, dict) else {}
 
 
 def run_workflow(module, target: str, args) -> list:

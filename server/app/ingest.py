@@ -23,7 +23,7 @@ from .diff import is_issue, item_value, upsert_finding, upsert_items
 from .models import Job, Scan, Target
 from .notify import notify_findings
 from .pipeline import children, expand, is_sql_finding, lead_item
-from .queue import PLAN_LOCK, load_plan, maybe_finish_scan, on_scan_done, promote_items
+from .queue import load_plan, maybe_finish_scan, on_scan_done, plan_lock, promote_items
 
 _WAKE = threading.Event()
 _STARTED = False
@@ -38,9 +38,16 @@ def wake() -> None:
 def ingest_job(session: Session, job: Job) -> None:
     """Process one saved result: findings, items (listed as assets and handed to the next stages), job status."""
     # a run starting meanwhile may move stage indexes (queue.start_run): read the job's stage and write
-    # everything that carries it under the same lock
-    with PLAN_LOCK:
+    # everything that carries it under the same lock. The commit ends the read snapshot taken before the lock
+    # (MySQL's REPEATABLE READ would otherwise keep showing the pre-remap row).
+    with plan_lock(job.scan_id):
+        session.commit()
         session.refresh(job)
+        if job.status != "saving":                  # a new run cancelled it while we waited: its result is stale
+            job.result_json = ""
+            session.add(job)
+            session.commit()
+            return
         try:
             payload = json.loads(job.result_json or "{}") or {}
         except Exception:  # noqa: BLE001
@@ -57,7 +64,12 @@ def ingest_job(session: Session, job: Job) -> None:
             session.commit()
             return
         plan = load_plan(scan)
-        stage = plan[job.stage] if 0 <= job.stage < len(plan) else {}
+        if not 0 <= job.stage < len(plan):          # its step is gone (orphaned by a remap): nothing to file it under
+            job.status, job.result_json = "cancelled", ""
+            session.add(job)
+            session.commit()
+            return
+        stage = plan[job.stage]
         kind = stage.get("kind", "")
         env_kind = str(env.get("kind") or "") if isinstance(env, dict) else ""
         new_findings: list[dict] = []
