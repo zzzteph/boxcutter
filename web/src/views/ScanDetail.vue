@@ -162,23 +162,23 @@ async function loadTargets() {
 }
 function tPage(d) { tOffset.value = Math.max(0, tOffset.value + d * TLIMIT); loadTargets() }
 // a stopped scan stays stopped: added targets wait for "Run again"
-function addedMsg(added, jobs) {
+// status: the scan's status the server reported after the add (a Stop pressed meanwhile cancelled the new jobs)
+function addedMsg(added, jobs, status) {
   if (!added) return 'No new targets (all of them are on the scan already).'
-  if (jobs) return `Added ${added} new target(s) — they are being scanned now.`
-  return `Added ${added} new target(s).` + (scan.value && scan.value.status === 'stopped'
-    ? ' The scan is stopped: use Run again to scan them.' : '')
+  if (status === 'stopped') return `Added ${added} new target(s). The scan is stopped: use Run again to scan them.`
+  return `Added ${added} new target(s)` + (jobs ? ' — they are being scanned now.' : '.')
 }
 async function addTargets() {
   const lines = addText.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   if (!lines.length) return
   adding.value = true
   try {
-    let added = 0, jobs = 0
+    let added = 0, jobs = 0, status
     for (let i = 0; i < lines.length; i += 20000) {
       const r = await api.post(`/scans/${id}/targets`, { targets: lines.slice(i, i + 20000) })
-      added += r.added; jobs += r.jobs
+      added += r.added; jobs += r.jobs; status = r.status
     }
-    addText.value = ''; alert(addedMsg(added, jobs))
+    addText.value = ''; alert(addedMsg(added, jobs, status))
     await Promise.all([loadTargets(), refresh()]); ensureLive()
   } catch (e) { alert(e.message) } finally { adding.value = false }
 }
@@ -188,7 +188,7 @@ async function uploadTargets(ev) {
   try {
     const fd = new FormData(); fd.append('file', f)
     const r = await api.postForm(`/scans/${id}/targets/upload`, fd)
-    alert(addedMsg(r.added, r.jobs)); await Promise.all([loadTargets(), refresh()]); ensureLive()
+    alert(addedMsg(r.added, r.jobs, r.status)); await Promise.all([loadTargets(), refresh()]); ensureLive()
   } catch (e) { alert(e.message) } finally { adding.value = false; ev.target.value = '' }
 }
 async function removeTarget(t) {

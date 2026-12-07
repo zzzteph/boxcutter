@@ -80,7 +80,8 @@ answer either. (An alias whose target is gone answers NXDOMAIN to its A query to
 answer, so it counts as existing.) A run with unchecked names exits 1, `data` holds the names that did resolve and the
 envelope's `unchecked` lists the rest, so a refusing or overloaded resolver can never turn into "nothing resolves".
 `--timeout` bounds the whole run (raised so every name can be asked twice at `--rate`, three times with
-`--wildcard`; a normal run needs one pass): names the time ran out for are unchecked too. The yaml `alive` step keeps hosts dnsx could not check. Unicode names are asked
+`--wildcard`, or at dnsx's own pace when nothing answers - about 16 names/s, each held 2 x 3s on one of its 100
+threads - if that is slower; a normal run needs one pass): names the time ran out for are unchecked too. The yaml `alive` step keeps hosts dnsx could not check. Unicode names are asked
 in the xn-- form browsers use (IDNA2008/UTS#46: `faß.de` is `xn--fa-hia.de`, not `fass.de`). Blank, comment and malformed lines in a list or wordlist
 are skipped, not counted as failures. `--resp` is kept for old command lines and has no effect.
 

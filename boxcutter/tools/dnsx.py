@@ -47,6 +47,9 @@ HELP = ("Check which names exist in DNS, brute-force a domain (--domain --wordli
 _RCODES = "noerror,nxdomain,servfail,refused,formerr,notimp"
 _SAMPLE = 5                # names asked again first when most failed, to tell a dead resolver from a broken zone
 _MIN_PASS = 5              # seconds: with less than this left of the run's time, a further pass is not started
+# seconds per name when nothing answers: dnsx's defaults (2 tries x 3s, 100 threads) hold a thread 6s per silent
+# name, so a zone that never replies is asked at ~16 names/sec whatever --rate allows
+_NO_REPLY = 2 * 3 / 100
 
 
 def add_arguments(parser) -> None:
@@ -64,15 +67,17 @@ def add_arguments(parser) -> None:
                              "0 = unthrottled (dnsx's 100-thread burst)")
     parser.add_argument("--timeout", type=int, default=120,
                         help="Time limit for the whole run in seconds (raised automatically so every name can be "
-                             "asked twice at --rate; names the time ran out for are reported as unchecked)")
+                             "asked twice at --rate, or at dnsx's ~16 names/s when nothing answers; names the time "
+                             "ran out for are reported as unchecked)")
     add_common_args(parser)
 
 
 def time_for(names: int, rate: int, timeout: int) -> int:
-    """Seconds a run needs: the given timeout, raised to fit `names` at `rate` names/sec with 50% headroom
-    (retries, slow resolvers) plus a fixed 30s for start-up and wildcard calibration."""
+    """Seconds a run needs: the given timeout, raised to fit `names` at `rate` names/sec - or at the pace of
+    names that get no reply at all, if slower - with 50% headroom plus a fixed 30s for start-up and wildcard
+    calibration."""
     if rate and rate > 0:
-        return max(timeout, int(names / rate * 1.5) + 30)
+        return max(timeout, int(names * max(1 / rate, _NO_REPLY) * 1.5) + 30)
     return timeout
 
 

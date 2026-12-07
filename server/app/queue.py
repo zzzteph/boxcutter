@@ -220,6 +220,12 @@ def start_run(session: Session, scan: Scan) -> int:
     return n
 
 
+# Writers that change a scan and its jobs in one transaction lock the scan row first (a Stop, a new run, a retry):
+# one order, so they queue behind each other on Postgres instead of deadlocking. FOR NO KEY UPDATE, so inserting
+# jobs (a foreign-key check on the scan row) is not blocked by it. SQLite ignores it (it has one writer anyway).
+SCAN_ROW_LOCK = {"key_share": True}
+
+
 def cancel_if_stopped(session: Session, scan_id: int) -> None:
     """Stop does not wait for the plan lock (a big run's enqueue can hold it for a minute): whoever queued jobs
     under the lock calls this afterwards, so jobs queued after a Stop are cancelled like the ones before it."""
@@ -234,7 +240,7 @@ def _new_run(session: Session, scan: Scan) -> None:
     # committed a new plan and run number since. Commit what the caller changed, end the read snapshot and reload,
     # or the stale plan would be remapped a second time onto rows already renumbered.
     session.commit()
-    session.refresh(scan)
+    session.refresh(scan, with_for_update=SCAN_ROW_LOCK)
     tmpl = session.get(Template, scan.template_id) if scan.template_id else None
     if tmpl is not None:
         try:

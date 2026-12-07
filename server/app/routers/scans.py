@@ -19,8 +19,8 @@ from ..models import Activity, Finding, Job, JobEvent, Scan, ScanItem, Scheduler
 from ..pipeline import INPUTS, SEED, PlanError
 from ..cron import CronError, describe as describe_cron, validate as validate_cron
 from ..window import WindowError, info as window_info, normalize as normalize_window
-from ..queue import (cancel_if_stopped, enqueue_entry_stages, fire_scheduler, load_plan, maybe_finish_scan,
-                     next_run, on_scan_done, plan_lock, start_run)
+from ..queue import (SCAN_ROW_LOCK, cancel_if_stopped, enqueue_entry_stages, fire_scheduler, load_plan,
+                     maybe_finish_scan, next_run, on_scan_done, plan_lock, start_run)
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -399,6 +399,7 @@ def stop(scan_id: int, session: Session = Depends(get_session)):
     scan.status = "stopped"
     scan.finished_at = datetime.now(timezone.utc)
     session.add(scan)
+    session.flush()                            # the scan row before its jobs: the lock order of queue._new_run
     session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
                     .values(status="cancelled"))
     session.commit()
@@ -429,7 +430,7 @@ def retry_failed(scan_id: int, session: Session = Depends(get_session)):
     session.commit()
     with plan_lock(scan_id):
         session.commit()
-        session.refresh(scan)
+        session.refresh(scan, with_for_update=SCAN_ROW_LOCK)
         seen = (Scan.status == scan.status,      # as read here: a Stop pressed after this writes a new finished_at
                 Scan.finished_at.is_(None) if scan.finished_at is None else Scan.finished_at == scan.finished_at)
         n = session.execute(update(Job).where(Job.scan_id == scan_id, Job.run_no == scan.run_no,
@@ -509,7 +510,7 @@ def _add(session: Session, scan: Scan, lines) -> dict:
             sch.targets_text = "\n".join(vals)
             session.add(sch)
             session.commit()
-    return {"added": added, "jobs": jobs}
+    return {"added": added, "jobs": jobs, "status": scan.status}
 
 
 @router.post("/{scan_id}/targets")

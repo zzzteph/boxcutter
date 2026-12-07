@@ -24,7 +24,7 @@ from .diff import is_issue, item_value, upsert_finding, upsert_items
 from .models import Job, Scan, Target
 from .notify import notify_findings
 from .pipeline import children, expand, is_sql_finding, lead_item
-from .queue import load_plan, maybe_finish_scan, on_scan_done, plan_lock, promote_items
+from .queue import cancel_if_stopped, load_plan, maybe_finish_scan, on_scan_done, plan_lock, promote_items
 
 _WAKE = threading.Event()
 _STARTED = False
@@ -126,6 +126,8 @@ def ingest_job(session: Session, job: Job) -> None:
             vals["status"] = "done"
         res = session.execute(update(Job).where(Job.id == job.id, Job.status == "saving").values(**vals))
         session.commit()
+        # a Stop takes no lock, so it may have cancelled the scan's jobs before the fan-out above was inserted
+        cancel_if_stopped(session, job.scan_id)
         if res.rowcount != 1:                       # cancelled meanwhile (scan stopped / re-run / deleted)
             session.execute(update(Job).where(Job.id == job.id).values(result_json=""))
             session.commit()
@@ -136,7 +138,7 @@ def ingest_job(session: Session, job: Job) -> None:
         if job.status == "pending":
             log_activity(session, "job_retry", f"{target.value} failed — retrying (attempt {job.attempts})",
                          scan_id=job.scan_id, runner_id=job.runner_id, severity="warn")
-        else:
+        elif job.status == "failed":
             log_activity(session, "job_failed", f"{target.value} failed after {job.attempts} attempts",
                          scan_id=job.scan_id, severity="warn")
     for f in new_findings:
