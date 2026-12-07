@@ -169,7 +169,8 @@ function addedMsg(added, jobs, r) {
   const msg = `Added ${added} new target(s)`
   if (r.status === 'stopped') return `${msg}. The scan is stopped: use Run again to scan them.`
   if (!jobs) return `${msg}.`
-  if (r.status === 'paused') return `${msg}. The scan is paused: they are scanned when you resume it.`
+  if (r.status === 'paused') return `${msg}. The scan is paused: they are scanned after you resume it` +
+    (r.window_open === false ? ', once its scan window opens.' : '.')
   if (r.window_open === false) return `${msg}. They are scanned when the scan window opens.`
   return `${msg} — they are being scanned now.`
 }

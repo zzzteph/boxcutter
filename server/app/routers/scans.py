@@ -405,6 +405,9 @@ def stop(scan_id: int, session: Session = Depends(get_session)):
                         .values(status="cancelled"))
         session.commit()
     retry_conflicts(session, brake)            # a run started at the same moment must not make Stop fail
+    # jobs queued while the cancel above ran (a fan-out, a requeue, a run's enqueue) were invisible to it, and
+    # their queuer still read the scan as running: cancel again now that 'stopped' is committed
+    cancel_if_stopped(session, scan_id)
     log_activity(session, "scan_stopped", f"Scan '{scan.name}' stopped", scan_id=scan_id, severity="warn")
     return {"ok": True, "status": scan.status}
 

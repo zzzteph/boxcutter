@@ -128,6 +128,7 @@ def ingest_job(session: Session, job: Job) -> None:
         res = session.execute(update(Job).where(Job.id == job.id, Job.status == "saving").values(**vals))
         session.commit()
         # a Stop takes no lock, so it may have cancelled the scan's jobs before the fan-out above was inserted
+        # (a Stop still committing cancels them itself, once committed)
         cancel_if_stopped(session, job.scan_id)
         if res.rowcount != 1:                       # cancelled meanwhile (scan stopped / re-run / deleted)
             session.execute(update(Job).where(Job.id == job.id).values(result_json=""))

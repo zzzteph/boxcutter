@@ -253,13 +253,13 @@ def cancel_if_stopped(session: Session, scan_id: int) -> None:
     """Stop does not wait for the plan lock (a big run's enqueue can hold it for a minute): whoever queued jobs
     under the lock calls this afterwards, so jobs queued after a Stop are cancelled like the ones before it.
 
-    A Stop still committing is waited for: its cancel only sees jobs committed before it began, and until it
-    commits the scan still reads 'running'. It locks the scan row first (stop()), so a shared lock on that row
-    here returns once it is done. Nothing else is held meanwhile (the commit first): no deadlock."""
+    A Stop still committing reads as 'running' here, and its own cancel only sees jobs committed before it began:
+    stop() therefore calls this too, once it has committed - jobs committed before that are seen by its call, the
+    ones after it by the queuer's own. Nothing waits for the Stop (the caller holds the plan lock, and the ingest
+    worker is one thread for every scan)."""
     session.commit()
 
     def cancel():
-        session.exec(select(Scan.id).where(Scan.id == scan_id).with_for_update(read=True)).first()
         stopped = select(Scan.id).where(Scan.id == scan_id, Scan.status == "stopped").exists()
         session.execute(update(Job).where(Job.scan_id == scan_id,
                                           Job.status.in_(["pending", "claimed", "running"]), stopped)
