@@ -20,7 +20,7 @@ from ..pipeline import INPUTS, SEED, PlanError
 from ..cron import CronError, describe as describe_cron, validate as validate_cron
 from ..window import WindowError, info as window_info, normalize as normalize_window
 from ..queue import (SCAN_ROW_LOCK, cancel_if_stopped, enqueue_entry_stages, fire_scheduler, load_plan,
-                     maybe_finish_scan, next_run, on_scan_done, plan_lock, start_run)
+                     maybe_finish_scan, next_run, on_scan_done, plan_lock, retry_conflicts, start_run)
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -396,13 +396,15 @@ def stop(scan_id: int, session: Session = Depends(get_session)):
     scan = _scan_or_404(session, scan_id)
     # No plan lock: Stop must take effect at once, not wait out a big run's enqueue. Whoever is queuing jobs under
     # the lock right now cancels them afterwards (queue.cancel_if_stopped) and never sets a stopped scan running.
-    scan.status = "stopped"
-    scan.finished_at = datetime.now(timezone.utc)
-    session.add(scan)
-    session.flush()                            # the scan row before its jobs: the lock order of queue._new_run
-    session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
-                    .values(status="cancelled"))
-    session.commit()
+    def brake():
+        scan.status = "stopped"
+        scan.finished_at = datetime.now(timezone.utc)
+        session.add(scan)
+        session.flush()                        # the scan row before its jobs: the lock order of queue._new_run
+        session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]))
+                        .values(status="cancelled"))
+        session.commit()
+    retry_conflicts(session, brake)            # a run started at the same moment must not make Stop fail
     log_activity(session, "scan_stopped", f"Scan '{scan.name}' stopped", scan_id=scan_id, severity="warn")
     return {"ok": True, "status": scan.status}
 
@@ -510,7 +512,8 @@ def _add(session: Session, scan: Scan, lines) -> dict:
             sch.targets_text = "\n".join(vals)
             session.add(sch)
             session.commit()
-    return {"added": added, "jobs": jobs, "status": scan.status}
+    return {"added": added, "jobs": jobs, "status": scan.status,
+            "window_open": window_info(scan.window_json)["window_open"]}
 
 
 @router.post("/{scan_id}/targets")

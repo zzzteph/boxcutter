@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, update
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from .activity import log_activity
@@ -226,13 +227,45 @@ def start_run(session: Session, scan: Scan) -> int:
 SCAN_ROW_LOCK = {"key_share": True}
 
 
+def _conflict(e: OperationalError) -> bool:
+    """The database gave up on the transaction and asks for it to be run again: a serialization failure (a
+    concurrent update under REPEATABLE READ / SERIALIZABLE) or a deadlock victim (Postgres, MySQL)."""
+    o = getattr(e, "orig", None)
+    code = getattr(o, "sqlstate", None)
+    if code is None and o is not None and getattr(o, "args", None):
+        code = o.args[0]
+    return code in ("40001", "40P01", 1213)
+
+
+def retry_conflicts(session: Session, fn, tries: int = 5):
+    """fn() - run again (after a rollback) when the database aborts it as a conflict. Only for idempotent
+    writes: Stop and its follow-up cancel must not fail because a run was being started at the same moment."""
+    for i in range(tries):
+        try:
+            return fn()
+        except OperationalError as e:
+            if i + 1 == tries or not _conflict(e):
+                raise
+            session.rollback()
+
+
 def cancel_if_stopped(session: Session, scan_id: int) -> None:
     """Stop does not wait for the plan lock (a big run's enqueue can hold it for a minute): whoever queued jobs
-    under the lock calls this afterwards, so jobs queued after a Stop are cancelled like the ones before it."""
-    stopped = select(Scan.id).where(Scan.id == scan_id, Scan.status == "stopped").exists()
-    session.execute(update(Job).where(Job.scan_id == scan_id, Job.status.in_(["pending", "claimed", "running"]),
-                                      stopped).values(status="cancelled"))
+    under the lock calls this afterwards, so jobs queued after a Stop are cancelled like the ones before it.
+
+    A Stop still committing is waited for: its cancel only sees jobs committed before it began, and until it
+    commits the scan still reads 'running'. It locks the scan row first (stop()), so a shared lock on that row
+    here returns once it is done. Nothing else is held meanwhile (the commit first): no deadlock."""
     session.commit()
+
+    def cancel():
+        session.exec(select(Scan.id).where(Scan.id == scan_id).with_for_update(read=True)).first()
+        stopped = select(Scan.id).where(Scan.id == scan_id, Scan.status == "stopped").exists()
+        session.execute(update(Job).where(Job.scan_id == scan_id,
+                                          Job.status.in_(["pending", "claimed", "running"]), stopped)
+                        .values(status="cancelled"))
+        session.commit()
+    retry_conflicts(session, cancel)
 
 
 def _new_run(session: Session, scan: Scan) -> None:

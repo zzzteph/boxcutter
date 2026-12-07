@@ -124,6 +124,7 @@ def ingest_job(session: Session, job: Job) -> None:
                 vals["runner_id"] = None
         else:
             vals["status"] = "done"
+        attempts, runner_id = job.attempts, job.runner_id   # as of this attempt: a scanner may re-claim it below
         res = session.execute(update(Job).where(Job.id == job.id, Job.status == "saving").values(**vals))
         session.commit()
         # a Stop takes no lock, so it may have cancelled the scan's jobs before the fan-out above was inserted
@@ -133,13 +134,16 @@ def ingest_job(session: Session, job: Job) -> None:
             session.commit()
             return
         session.refresh(job)
+        # what this ingest wrote - unless a Stop cancelled it just now. Not the status read back: a requeued job
+        # may already be claimed again.
+        wrote = "cancelled" if job.status == "cancelled" else vals["status"]
 
     if error:
-        if job.status == "pending":
-            log_activity(session, "job_retry", f"{target.value} failed — retrying (attempt {job.attempts})",
-                         scan_id=job.scan_id, runner_id=job.runner_id, severity="warn")
-        elif job.status == "failed":
-            log_activity(session, "job_failed", f"{target.value} failed after {job.attempts} attempts",
+        if wrote == "pending":
+            log_activity(session, "job_retry", f"{target.value} failed — retrying (attempt {attempts})",
+                         scan_id=job.scan_id, runner_id=runner_id, severity="warn")
+        elif wrote == "failed":
+            log_activity(session, "job_failed", f"{target.value} failed after {attempts} attempts",
                          scan_id=job.scan_id, severity="warn")
     for f in new_findings:
         if f["severity"] == "Critical":

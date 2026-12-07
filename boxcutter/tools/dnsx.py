@@ -74,11 +74,10 @@ def add_arguments(parser) -> None:
 
 def time_for(names: int, rate: int, timeout: int) -> int:
     """Seconds a run needs: the given timeout, raised to fit `names` at `rate` names/sec - or at the pace of
-    names that get no reply at all, if slower - with 50% headroom plus a fixed 30s for start-up and wildcard
-    calibration."""
-    if rate and rate > 0:
-        return max(timeout, int(names * max(1 / rate, _NO_REPLY) * 1.5) + 30)
-    return timeout
+    names that get no reply at all, if slower (always, unthrottled) - with 50% headroom plus a fixed 30s for
+    start-up and wildcard calibration."""
+    per = max(1 / rate, _NO_REPLY) if rate and rate > 0 else _NO_REPLY   # unthrottled: dnsx's own pace
+    return max(timeout, int(names * per * 1.5) + 30)
 
 
 def _base_domain(name: str) -> str:
